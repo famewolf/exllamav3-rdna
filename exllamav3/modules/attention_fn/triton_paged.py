@@ -1276,33 +1276,11 @@ def _decode_split_body(
         else:
             scores = scores * qk_scale_log2e
         if REL_EXTENT > 0:
-            if D_REL > 0:
-                if n0 + BLOCK_N > q_abs_0 - REL_EXTENT:
-                    if q_len == 1:
-                        rev_cols = (REL_EXTENT - 1 - q_abs_0) + offs_n
-                        b_tile = tl.load(
-                            rel_bank + offs_rel[:, None] * REL_EXTENT + rev_cols[None, :],
-                            mask=rel_mask[:, None] & (rev_cols[None, :] >= 0) & (rev_cols[None, :] < REL_EXTENT),
-                            other=0.0,
-                        )
-                        scores = tl.dot(r_tile, b_tile, acc=scores)
-                    else:
-                        rev_base = (REL_EXTENT - 1 - q_abs_0) + n0 - (q_len - 1)
-                        rev_cols = rev_base + tl.arange(0, T_W)
-                        b_tile = tl.load(
-                            rel_bank + offs_rel[:, None] * REL_EXTENT + rev_cols[None, :],
-                            mask=rel_mask[:, None] & (rev_cols[None, :] >= 0) & (rev_cols[None, :] < REL_EXTENT),
-                            other=0.0,
-                        )
-                        T = tl.dot(r_tile, b_tile).to(tl.float16)
-                        g_idx = tl.arange(0, BLOCK_N)[None, :] - row_q[:, None] + (q_len - 1)
-                        scores += tl.gather(T, g_idx, axis=1).to(tl.float32)
-            else:
-                dist = q_abs[:, None] - offs_n[None, :]
-                rel_row = ((batch * q_len + row_q) * n_q_heads + q_head) * REL_EXTENT
-                bias = tl.load(rel + rel_row[:, None] + dist,
-                               mask=valid_row[:, None] & (dist >= 0) & (dist < REL_EXTENT), other=0.0)
-                scores += bias.to(tl.float32) * 1.4426950408889634
+            dist = q_abs[:, None] - offs_n[None, :]
+            rel_row = ((batch * q_len + row_q) * n_q_heads + q_head) * REL_EXTENT
+            bias = tl.load(rel + rel_row[:, None] + dist,
+                           mask=valid_row[:, None] & (dist >= 0) & (dist < REL_EXTENT), other=0.0)
+            scores += bias.to(tl.float32) * 1.4426950408889634 * 1.4426950408889634
 
         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
         if CAUSAL and q_len > 1:
@@ -3341,25 +3319,8 @@ def paged_attn_triton_prefill(
                     window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
                    ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
-            if staging_slices is None:
-                launches = (None,)
-            else:
-                # Sliced staging launches the split form whatever the split count, and from the second slice
-                # on its resume form, which reloads the running accumulator: its own footprint (the reload of
-                # a BLOCK_M x HD_PAD fp32 tile goes through shared memory on some backends)
-                kd_, vd_, w_ = staging_slices[4], staging_slices[5], staging_slices[7]
-                id_bt = _get_identity_bt(q.device, bsz * w_).view(bsz, w_)
-                dummy = _get_dummy_f32(q.device)
-                splits = kv_splits(cfg[0], w_)
-                launches = tuple(
-                    _StagingSlice(kd_, vd_, id_bt, resume * w_ * page_size, resume, splits, dummy, dummy)
-                    for resume in (0, 1)
-                )
-            need = 0
-            for s in launches:
-                _, args, nw, ns, *_ = prepare(cfg, slice = s, alloc_partials = False)
-                need = max(need, shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns))
-            return need
+            _, args, nw, ns, *_ = prepare(cfg, alloc_partials = False)
+            return shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns)
         cfg = pick_config(q.device, "paged_attn_prefill", pick_key, candidates, probe)
 
         if staging_slices is not None:

@@ -224,6 +224,13 @@ def _qsa_sparse_split_kernel(
     n_start = split * split_len
     n_end = tl.minimum(n_start + split_len, k_len)
 
+    if n_start >= n_end:
+        if split < num_splits:
+            ml_base = (pid * num_splits + split) * BLOCK_H * 2
+            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_H,), -float("inf"), tl.float32))
+            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_H,), tl.float32))
+        return
+
     offs_d = tl.arange(0, head_dim)
     q_base = (batch.to(tl.int64) * n_q_heads + q_head) * head_dim
 
@@ -266,45 +273,51 @@ def _qsa_sparse_split_kernel(
             else:
                 tok = idx_c.to(tl.int64)
 
-            if QCK > 0:
-                k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
-            else:
-                k_ptrs = k_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
-                k_tile = tl.trans(tl.load(k_ptrs, mask = valid_n[:, None], other = 0.0))
-            scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+        if QCK > 0:
+            k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
+        else:
+            k_ptrs = k_cache + ((tok[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+            k_tile = tl.load(k_ptrs, mask = valid_n[None, :], other = 0.0)
+        scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
 
-            valid = valid_row[:, None] & valid_n[None, :]
-            scores = tl.where(valid, scores, -float("inf"))
+        valid = valid_row[:, None] & valid_n[None, :]
+        scores = tl.where(valid, scores, -float("inf"))
 
-            m_new = tl.maximum(m, tl.max(scores, axis = 1))
-            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-            p = tl.exp2(scores - m_exp[:, None])
-            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
-            l = l * alpha + tl.sum(p, axis = 1)
+        m_new = tl.maximum(m, tl.max(scores, axis = 1))
+        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+        p = tl.exp2(scores - m_exp[:, None])
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+        l = l * alpha + tl.sum(p, axis = 1)
 
-            if QCV > 0:
-                # Rotated-domain values: partials stay rotated when FINAL=False
-                v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
-            else:
-                v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
-                v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
-            acc *= alpha[:, None]
-            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
-            m = m_new
+        if QCV > 0:
+            # Rotated-domain values: partials stay rotated when FINAL=False
+            v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
+        else:
+            v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+            v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        m = m_new
 
     if FINAL:
         denom = tl.where(l == 0.0, 1.0, l)
         o_tile = (acc / denom[:, None]).to(tl.float16)
         if QCV > 0:
-            o_tile = _rot_h32(o_tile, h32, BLOCK_H, head_dim)
-        tl.store(partial_o + q_base[:, None] + offs_d[None, :], o_tile, mask = valid_row[:, None])
-    else:
-        if split < num_splits:
-            po_base = (pid * num_splits + split) * BLOCK_H * head_dim
-            tl.store(partial_o + po_base + rows[:, None] * head_dim + offs_d[None, :], acc)
-            ml_base = (pid * num_splits + split) * BLOCK_H * 2
-            tl.store(partial_ml + ml_base + rows * 2, m)
-            tl.store(partial_ml + ml_base + rows * 2 + 1, l)
+            # Rotated-domain values: the partials stay rotated, the combine rotates back
+            v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
+        else:
+            v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+            v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        m = m_new
+
+    if split < num_splits:
+        po_base = (pid * num_splits + split) * BLOCK_H * head_dim
+        tl.store(partial_o + po_base + rows[:, None] * head_dim + offs_d[None, :], acc)
+        ml_base = (pid * num_splits + split) * BLOCK_H * 2
+        tl.store(partial_ml + ml_base + rows * 2, m)
+        tl.store(partial_ml + ml_base + rows * 2 + 1, l)
 
 
 _sm_counts = {}
