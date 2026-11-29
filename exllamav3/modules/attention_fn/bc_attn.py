@@ -682,7 +682,7 @@ class BCAttn:
                  "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL", "SEQ")},
+                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL")},
                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
                      page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
