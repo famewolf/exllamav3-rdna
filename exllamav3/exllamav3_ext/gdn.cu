@@ -8,7 +8,9 @@
 #include "compat.cuh"
 #include "graph.cuh"
 #include "gdn.cuh"
+#include <array>
 #include <cmath>
+#include <map>
 
 using bfloat16 = __nv_bfloat16;
 #define MAX_K_HEADS 32
@@ -2678,9 +2680,9 @@ void batched_scan_replay
     bool mamba2 = kind == 1;
     bool channelwise = kind == 2;
     float scale = 1.0f / sqrtf(k_head_dim);
-    // One job per block.x; the batch rows of a single sequence replay serially per layer, so the
-    // v-split that keeps bsz = 1 passes occupied applies here as well
-    int v_split = (!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
+    // One job per block.x. The v-split keeps the device occupied in a bsz = 1 pass, which a lone job
+    // is; a launch over several layers fills it unsplit, at a quarter of the blocks
+    int v_split = (jobs.size() == 1 && !mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
     dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
 
     for (size_t base = 0; base < jobs.size(); base += REPLAY_MAX_JOBS)
@@ -2735,4 +2737,50 @@ void batched_scan_replay
         #undef LAUNCH_REPLAY_128
         cuda_check(cudaPeekAtLastError());
     }
+}
+
+void rewind_recurrent_layers
+(
+    std::vector<RewindLayer> const& layers,
+    int slot,
+    int last_history,
+    int num_tokens,
+    int spec_row,
+    int bsz,
+    int seqlen,
+    int tstride,
+    int base_row,
+    int scratch_row
+)
+{
+    TORCH_CHECK(0 <= num_tokens && num_tokens <= last_history,
+                "rewind_recurrent_layers: ", num_tokens, " tokens outside the recorded history of ", last_history);
+    int prefix = last_history + 1 - num_tokens;
+    TORCH_CHECK(num_tokens == 0 || (prefix <= seqlen && 0 <= spec_row && spec_row < bsz),
+                "rewind_recurrent_layers: prefix or batch row outside the staged pass");
+    // Row-major pass: row b's tokens start at b * seqlen, one row apart; token-major: at b, bsz apart
+    size_t row0 = tstride == 1 ? (size_t) spec_row * seqlen : spec_row;
+
+    std::map<int, std::vector<ConvRewindJob>> conv;
+    std::map<std::array<int, 7>, std::vector<ScanReplayJob>> replay;
+    for (const RewindLayer& l : layers)
+    {
+        uintptr_t ring = l.conv + (size_t) slot * l.qkv_dim * l.conv_cols * sizeof(bfloat16);
+        size_t window = (size_t) (l.conv_cols - num_tokens - l.conv_k) * sizeof(bfloat16);
+        conv[l.device_index].emplace_back(ring + window, ring, l.qkv_dim, l.conv_k, l.conv_cols);
+        if (num_tokens == 0) continue;
+
+        size_t state_row = (size_t) l.num_v_heads * l.k_head_dim * l.v_head_dim * (l.state_half ? sizeof(__half) : sizeof(float));
+        replay[{l.device_index, l.kind, l.num_k_heads, l.num_v_heads, l.k_head_dim, l.v_head_dim, l.state_half}].emplace_back(
+            l.qkv + row0 * l.qkv_dim * sizeof(bfloat16),
+            l.g + row0 * l.g_dim * sizeof(float),
+            l.beta + row0 * l.num_v_heads * sizeof(bfloat16),
+            l.state + base_row * state_row,
+            l.state + scratch_row * state_row,
+            l.D, prefix, tstride);
+    }
+    for (auto const& [device_index, jobs] : conv)
+        batched_conv_rewind(jobs, device_index);
+    for (auto const& [key, jobs] : replay)
+        batched_scan_replay(jobs, key[0], key[1], key[2], key[3], key[4], key[5], key[6] != 0);
 }
