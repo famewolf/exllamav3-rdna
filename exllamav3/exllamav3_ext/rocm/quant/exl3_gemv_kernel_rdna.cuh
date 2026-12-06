@@ -19,6 +19,8 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
+#include "../hc_dpp_rdna.cuh"
+
 #include "../../ptx.cuh"
 #include "../../quant/exl3_dq.cuh"
 #include "exl3_gemv_tiles_rdna.cuh"
@@ -282,10 +284,10 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
 
     // Quad reduction: after two xor hops every lane of quad g holds the full
     // sum for columns g (accA) and g+8 (accB)
-    accA += __shfl_xor(accA, 1, 32);
-    accA += __shfl_xor(accA, 2, 32);
-    accB += __shfl_xor(accB, 1, 32);
-    accB += __shfl_xor(accB, 2, 32);
+    accA += hc_dpp<HC_DPP_QUAD_XOR1>(accA);
+    accA += hc_dpp<HC_DPP_QUAD_XOR2>(accA);
+    accB += hc_dpp<HC_DPP_QUAD_XOR1>(accB);
+    accB += hc_dpp<HC_DPP_QUAD_XOR2>(accB);
 
     // Remap to the LDS core's contract: lane l (0-15) returns column l.
     // Column c < 8 lives in quad 4c (accA); column c >= 8 in quad 4*(c-8)

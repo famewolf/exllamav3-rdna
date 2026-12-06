@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_fp16.h>
+#include "../hc_dpp_rdna.cuh"
 #include "../../util.h"
 #include "../../util.cuh"
 #include "../../ptx.cuh"
@@ -216,8 +217,11 @@ void exl3_rdna3_had_kernel
         float ss = 0.0f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) ss = fmaf(f[i], f[i], ss);
-        #pragma unroll
-        for (int i = 16; i > 0; i >>= 1) ss += __shfl_xor(ss, i);
+        ss += exl3_rdna3_had::had_xor<16>(ss);
+        ss += exl3_rdna3_had::had_xor<8>(ss);
+        ss += exl3_rdna3_had::had_xor<4>(ss);
+        ss += exl3_rdna3_had::had_xor<2>(ss);
+        ss += exl3_rdna3_had::had_xor<1>(ss);
         const float rmf = rsqrtf(ss / 128.0f + gn.eps);
         float w[4], g[4];
         if (gn.flags & GN_W_BF16)
@@ -588,8 +592,8 @@ __device__ __forceinline__ void exl3_rdna3_unit
         for (int f = 0; f < 2; ++f)
         {
             float v = acc[m][j][f];
-            v += __shfl_xor(v, 1);
-            v += __shfl_xor(v, 2);
+            v += exl3_rdna3_had::had_xor<1>(v);
+            v += exl3_rdna3_had::had_xor<2>(v);
             if constexpr (RAW)
             {
                 // Codebook value = k_inv * h + k_bias: sum(w * x) = k_inv * sum(h * x) + k_bias * sum(x)

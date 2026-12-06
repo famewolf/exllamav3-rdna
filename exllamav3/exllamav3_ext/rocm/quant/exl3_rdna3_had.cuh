@@ -7,26 +7,40 @@
 
 #include <cuda_fp16.h>
 
+#include "../hc_dpp_rdna.cuh"
+
 namespace exl3_rdna3_had {
+
+// __shfl_xor in the VALU instead of ds_bpermute: row_xmask for 1..8 within the row of 16,
+// v_permlanex16 for 16. Same value in every lane and the same add order as the shuffle.
+template <int O>
+__device__ __forceinline__ float had_xor(float v)
+{
+    if constexpr (O == 16) return hc_permlanex16(v);
+    else return hc_xor16<O>(v);
+}
+
+template <int O>
+__device__ __forceinline__ void had_step(float& h0, float& h1, float& h2, float& h3, int lane)
+{
+    const float p0 = had_xor<O>(h0), p1 = had_xor<O>(h1), p2 = had_xor<O>(h2), p3 = had_xor<O>(h3);
+    const bool hi = lane & O;
+    h0 = hi ? p0 - h0 : h0 + p0;
+    h1 = hi ? p1 - h1 : h1 + p1;
+    h2 = hi ? p2 - h2 : h2 + p2;
+    h3 = hi ? p3 - h3 : h3 + p3;
+}
 
 // Natural-order 128-point Walsh-Hadamard across one wave, lane holds elements 4 * lane .. + 3
 __device__ __forceinline__ void had128(float& h0, float& h1, float& h2, float& h3, int lane)
 {
     float s0 = h0 + h1, d0 = h0 - h1, s1 = h2 + h3, d1 = h2 - h3;
     h0 = s0 + s1; h1 = d0 + d1; h2 = s0 - s1; h3 = d0 - d1;
-    #pragma unroll
-    for (int i = 1; i < 32; i <<= 1)
-    {
-        float p0 = __shfl_xor(h0, i);
-        float p1 = __shfl_xor(h1, i);
-        float p2 = __shfl_xor(h2, i);
-        float p3 = __shfl_xor(h3, i);
-        bool hi = lane & i;
-        h0 = hi ? p0 - h0 : h0 + p0;
-        h1 = hi ? p1 - h1 : h1 + p1;
-        h2 = hi ? p2 - h2 : h2 + p2;
-        h3 = hi ? p3 - h3 : h3 + p3;
-    }
+    had_step<1>(h0, h1, h2, h3, lane);
+    had_step<2>(h0, h1, h2, h3, lane);
+    had_step<4>(h0, h1, h2, h3, lane);
+    had_step<8>(h0, h1, h2, h3, lane);
+    had_step<16>(h0, h1, h2, h3, lane);
 }
 
 // One 128-element block c of row m, lane holding elements 4 * lane .. +3 (fp16)
@@ -55,8 +69,11 @@ __device__ __forceinline__ void transform_block
     const half2 p1 = __floats2half2_rn(h2 * r, h3 * r);
 
     float s = __low2float(p0) + __high2float(p0) + __low2float(p1) + __high2float(p1);
-    #pragma unroll
-    for (int i = 1; i < 32; i <<= 1) s += __shfl_xor(s, i);
+    s += had_xor<1>(s);
+    s += had_xor<2>(s);
+    s += had_xor<4>(s);
+    s += had_xor<8>(s);
+    s += had_xor<16>(s);
     if (lane == 0) xcs[(size_t) m * kblocks + c] = s;
 
     // Elements 4 * lane .. +3 of the block: k-slice c * 8 + lane / 4, offset j0 = 4 * (lane % 4)
