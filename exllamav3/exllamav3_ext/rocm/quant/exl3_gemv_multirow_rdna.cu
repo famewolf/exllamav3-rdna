@@ -54,6 +54,7 @@
 // =============================================================================
 
 #include <cuda_fp16.h>
+#include "../hc_dpp_rdna.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include "../../util.h"
@@ -229,10 +230,10 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr
     #pragma unroll
     for (int r = 0; r < M; ++r)
     {
-        accA[r] += __shfl_xor(accA[r], 1, 32);
-        accA[r] += __shfl_xor(accA[r], 2, 32);
-        accB[r] += __shfl_xor(accB[r], 1, 32);
-        accB[r] += __shfl_xor(accB[r], 2, 32);
+        accA[r] += hc_dpp<HC_DPP_QUAD_XOR1>(accA[r]);
+        accA[r] += hc_dpp<HC_DPP_QUAD_XOR2>(accA[r]);
+        accB[r] += hc_dpp<HC_DPP_QUAD_XOR1>(accB[r]);
+        accB[r] += hc_dpp<HC_DPP_QUAD_XOR2>(accB[r]);
         float vA = __shfl(accA[r], (lane & 7) * 4, 32);
         float vB = __shfl(accB[r], (lane & 7) * 4, 32);
         out[r] = (lane & 8) ? vB : vA;
