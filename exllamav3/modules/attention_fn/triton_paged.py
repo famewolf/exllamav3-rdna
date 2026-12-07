@@ -2403,7 +2403,7 @@ def paged_attn_triton_prefill(
                 splits = min(splits, max_splits)
         return splits
 
-    def prepare(cfg, slice = None):
+    def prepare(cfg, slice = None, alloc_partials = True):
         """Launch geometry for one tile config: grid, kv split count, partial buffers and the
         kernel argument list (the probe compiles with exactly the launch's arguments). A staging
         slice overrides the cache tensors, block table, kv offset, resume flag and split count,
@@ -2419,8 +2419,12 @@ def paged_attn_triton_prefill(
         is_split = splits > 1 or part_o is not None
         if is_split:
             if part_o is None:
-                part_o = torch.empty(programs * splits * block_m * hd_pad, dtype = torch.float32, device = q.device)
-                part_ml = torch.empty(programs * splits * block_m * 2, dtype = torch.float32, device = q.device)
+                if alloc_partials:
+                    part_o = torch.empty(programs * splits * block_m * hd_pad, dtype = torch.float32, device = q.device)
+                    part_ml = torch.empty(programs * splits * block_m * 2, dtype = torch.float32, device = q.device)
+                else:
+                    part_o = q   # probe only: footprint, no allocation
+                    part_ml = q
             partial_o = part_o
             partial_ml = part_ml
         else:
@@ -2456,8 +2460,25 @@ def paged_attn_triton_prefill(
                     window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
                    ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
-            _, args, nw, ns, *_ = prepare(cfg)
-            return shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns)
+            if staging_slices is None:
+                launches = (None,)
+            else:
+                # Sliced staging launches the split form whatever the split count, and from the second slice
+                # on its resume form, which reloads the running accumulator: its own footprint (the reload of
+                # a BLOCK_M x HD_PAD fp32 tile goes through shared memory on some backends)
+                kd_, vd_, w_ = staging_slices[4], staging_slices[5], staging_slices[7]
+                id_bt = _get_identity_bt(q.device, bsz * w_).view(bsz, w_)
+                dummy = _get_dummy_f32(q.device)
+                splits = kv_splits(cfg[0], w_)
+                launches = tuple(
+                    _StagingSlice(kd_, vd_, id_bt, resume * w_ * page_size, resume, splits, dummy, dummy)
+                    for resume in (0, 1)
+                )
+            need = 0
+            for s in launches:
+                _, args, nw, ns, *_ = prepare(cfg, slice = s, alloc_partials = False)
+                need = max(need, shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns))
+            return need
         cfg = pick_config(q.device, "paged_attn_prefill", pick_key, candidates, probe)
 
         if staging_slices is not None:
