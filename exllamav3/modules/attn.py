@@ -805,10 +805,7 @@ class Attention(Module):
         if self.rel_bias is None and self.sink_proj is None:
             return None, self.sinks
         xq = x[0] if isinstance(x, tuple) else x
-        if self.rel_bias is not None:
-            rel = self.rel_bias.forward_factored(xq, params) if xq.is_cuda else self.rel_bias.forward(xq, params)
-        else:
-            rel = None
+        rel = self.rel_bias.forward(xq, params) if self.rel_bias is not None else None
         sinks = self.sinks
         if self.sink_proj is not None:
             sinks = self.sink_proj.forward(xq, params)[..., : self.num_q_heads].float()
@@ -1270,11 +1267,11 @@ class Attention(Module):
             staging_pages = None
             if self.qsa_indexer is not None:
                 staging_pages = -(-(self.qsa_indexer.sparse_threshold() + seqlen) // PAGE_SIZE)
-            # Otherwise take the bound from the host copy of cache_seqlens when the caller has one
-            # (the generator and batch_shape mode build it on the CPU, so no sync): the kernels' fallback
+            # Prefill-sized chunks otherwise take the bound from the host copy of cache_seqlens when
+            # the caller has one (the generator builds it on the CPU, so no sync): the kernels' fallback
             # bound is the block table's width plus the chunk, which counts the chunk twice once the
-            # table covers it and starves decode splits when the block table is wider than the live context
-            if max_kv_len is None:
+            # table covers it and can push a short context into the kv-split regime
+            if max_kv_len is None and seqlen > 16:
                 cs_host = params.get("cache_seqlens")
                 if isinstance(cs_host, torch.Tensor) and cs_host.device.type == "cpu" and cs_host.numel():
                     max_kv_len = int(cs_host.max())

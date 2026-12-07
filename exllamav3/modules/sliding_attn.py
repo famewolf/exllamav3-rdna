@@ -915,10 +915,7 @@ class SlidingAttention(Module):
         if self.rel_bias is None and self.sink_proj is None:
             return None, self.sinks
         xq = x[0] if isinstance(x, tuple) else x
-        if self.rel_bias is not None:
-            rel = self.rel_bias.forward_factored(xq, params) if xq.is_cuda else self.rel_bias.forward(xq, params)
-        else:
-            rel = None
+        rel = self.rel_bias.forward(xq, params) if self.rel_bias is not None else None
         sinks = self.sinks
         if self.sink_proj is not None:
             sinks = self.sink_proj.forward(xq, params)[..., : self.num_q_heads].float()
