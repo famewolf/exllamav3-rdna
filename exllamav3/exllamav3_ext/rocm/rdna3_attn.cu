@@ -958,7 +958,7 @@ void rdna3_attn_verify_wmma_kernel
             float mx = -INFINITY;
             #pragma unroll
             for (int i = 0; i < 4; ++i) { sv[i] = sbuf[r][sub * 4 + i]; mx = fmaxf(mx, sv[i]); }
-            #pragma unroll
+
             mx = fmaxf(mx, attn_xor<1>(mx)); mx = fmaxf(mx, attn_xor<2>(mx)); mx = fmaxf(mx, attn_xor<4>(mx));
             const float m_old = mrow[r];
             const float m_new = fmaxf(m_old, mx);
@@ -970,7 +970,7 @@ void rdna3_attn_verify_wmma_kernel
                 ps4 += p;
                 pbuf[r][sub * 4 + i] = (_Float16) p;
             }
-            #pragma unroll
+
             ps4 += attn_xor<1>(ps4); ps4 += attn_xor<2>(ps4); ps4 += attn_xor<4>(ps4);
             if (sub == 0)
             {
