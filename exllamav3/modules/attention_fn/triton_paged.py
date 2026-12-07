@@ -1135,7 +1135,6 @@ def _decode_split_body(
 
     rows = tl.arange(0, BLOCK_ROWS)
     total_k_len = tl.load(cache_seqlens + batch) + kv_append_len
-    q_abs = total_k_len - q_len + row_q
 
     if WINDOW_LEFT >= 0:
         # Sliding-window layers only need keys >= (first query position - window): split that range, not the whole
