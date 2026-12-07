@@ -1046,6 +1046,15 @@ def _decode_split_body(
     qk_scale_log2e = scale * 1.4426950408889634
 
 
+    # Empty split: skip Q load, H32 rotation, rel_states load and partial_o write; combine skips
+    # splits whose partial_ml max is -inf.
+    if not FINAL and n_start >= n_end:
+        if split < num_splits:
+            ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
+            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_ROWS,), -float("inf"), tl.float32))
+            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_ROWS,), tl.float32))
+        return
+
     m = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
     l = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
     acc = tl.zeros((BLOCK_ROWS, HD_PAD), tl.float32)
