@@ -418,29 +418,31 @@ class BCAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
+        k_split = None
+        if ROCM and _rdna3_attn_enable and getattr(ext, "HAS_RDNA3_ATTN", False) and gfx_arch(dev).startswith("gfx11"):
+            # Same arguments and partial layout as the Triton kernel, so the Triton combine reduces its
+            # output. Covers causal full attention, no softcap / sinks, q_len <= 16, head_dim 128 / 256,
+            # fp16 or 8-bit K and V, softmax scale 1/sqrt(head_dim); reads the kv range in 32-token tiles
+            kb, vb = (self.k_bits, self.v_bits) if self.quant else (0, 0)
+            if (
+                causal and window_left < 0 and window_right < 0 and not self.softcap and
+                self.sinks is None and q_len <= 16 and hd in (128, 256) and hd_pad == hd and
+                self.v_head_dim == hd and kb == vb and kb in (0, 8) and
+                abs(float(self.sm_scale) - hd ** -0.5) < 1e-6
+            ):
+                k_split = ext.rdna3_attn_split_kernel(kb, hd, q_len, kvh, group_size)
+            if k_split is not None:
+                block_n = 32
+                mult = int(os.environ.get("EXL3_RDNA3_ATTN_SPLIT_MULT", 16))
+                splits_cap = max(1, min(mult * _get_sm_count(dev) // programs, 128))
         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
         if self.per_query:
-            # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
-            rb = self.module.rel_bias
-            d_rel = rb.d_rel
-            d_rel_pad = max(16, triton.next_power_of_2(d_rel))
-            if q_len > 1 and not _HAS_GATHER:
-                raise BCKernelTooLarge("BC_Attention: factored rel_bias with q_len > 1 requires tl.gather")
-            t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if q_len > 1 else 16
-            if q_len > 1 and not ROCM:
-                split_warps, split_stages = 8, 1
             split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
-            sig = sig | {
-                "rel": "*fp16:16", "rel_bank": "*fp16:16",
-                "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr",
-                "D_REL": "constexpr", "D_REL_PAD": "constexpr", "T_W": "constexpr",
-            }
-            consts = consts | dict(
-                SINK_ROWS = True, REL_EXTENT = rb.extent,
-                D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
-            )
-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                  pointer_range_32 = self._pointer_range_32())
+            sig = sig | {"rel": "*fp16:16", "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr"}
+            consts = consts | dict(SINK_ROWS = True, REL_EXTENT = self.module.rel_bias.extent)
+        if k_split is None:
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+                                      pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
