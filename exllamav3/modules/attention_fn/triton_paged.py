@@ -778,6 +778,9 @@ _StagingSlice = namedtuple("_StagingSlice", "kc vc bt kv_offset resume force_spl
 # where the staged window feeds SDPA (sm_75) every prefill chunk stages (util/backend.py)
 from ...util.backend import qc_prefill_two_pass_min_q, sdpa_prefill as _sdpa_prefill, fa75_prefill as _fa75_prefill
 
+_id_bt_cache = {}
+_zeros_i32_cache = {}
+_dummy_f32_cache = {}
 def _get_identity_bt(device, n: int) -> torch.Tensor:
     t = _id_bt_cache.get(device)
     if t is None or t.numel() < n:
