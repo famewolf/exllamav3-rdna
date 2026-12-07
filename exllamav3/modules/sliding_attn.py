@@ -532,7 +532,6 @@ class SlidingAttention(Module):
                 qmap =  qmap + ".o" if qmap is not None else None,
                 out_dtype = out_dtype,
                 select_hq_bits = select_hq_bits,
-                qbits_key = qbits_key,
                 qgroup = key + ".o" if qmap is not None else None,
                 trim_padded_out = True,
             )
@@ -582,7 +581,6 @@ class SlidingAttention(Module):
                 out_dtype = torch.half,
                 pad_to = 1,
                 select_hq_bits = select_hq_bits,
-                qbits_key = qbits_key,
             )
             self.headwise_gate = not full_gate
             self.register_submodule(self.g_proj)
@@ -1180,13 +1178,11 @@ class SlidingAttention(Module):
             v_new = v,
         )
 
-        # (the gate kernels of the cached path: the gate in half precision ops rounds twice, and the two paths
-        # then differ by more than a rounding, which the output projection amplifies)
         if self.headwise_gate:
-            if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
-            else: ext.mul_sigmoid_broadcast_(o, g)
+            if self.gate_softplus: o *= torch.nn.functional.softplus(g.float()).to(o.dtype).unsqueeze(-1)
+            else: o *= g.sigmoid().unsqueeze(-1)
         o = o.view((bsz, seqlen, self.num_q_heads * self.head_dim))
-        if self.full_gate: ext.mul_sigmoid_(o, g)
+        if self.full_gate: o *= g.sigmoid()
         o = self.project_o(o, bsz, seqlen, params)
         return o
 
