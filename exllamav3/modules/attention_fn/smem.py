@@ -15,6 +15,7 @@ the compile the launch would have done anyway.
 
 import os
 import torch
+_cap = {}
 
 _limit = {}
 # Test override: pretend the device grants at most this many bytes, to exercise the ladders on
