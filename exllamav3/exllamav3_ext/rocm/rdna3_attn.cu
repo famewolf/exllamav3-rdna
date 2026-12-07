@@ -8,6 +8,7 @@
 #include "../util.cuh"
 #include "../triton_kernel.h"
 #include "rdna3_attn.h"
+#include "hc_dpp_rdna.cuh"
 
 // Flash-decoding split kernel for AMD RDNA3 (gfx11, wave32), a drop-in for the Triton
 // _paged_attn_decode_split_kernel on the graphed decode/verify path (bc_attn.py): same launch
@@ -48,17 +49,30 @@ __device__ __forceinline__ uint32_t bytes_to_h2c(uint32_t w, uint32_t sel)
     return *reinterpret_cast<uint32_t*>(&v);
 }
 
+template <int O>
+__device__ __forceinline__ float attn_xor(float v)
+{
+    if constexpr (O == 16) return hc_permlanex16(v);
+    else return hc_xor16<O>(v);
+}
+
 __device__ __forceinline__ float wave_max(float v)
 {
-    #pragma unroll
-    for (int i = 16; i > 0; i >>= 1) v = fmaxf(v, __shfl_xor(v, i));
+    v = fmaxf(v, attn_xor<16>(v));
+    v = fmaxf(v, attn_xor<8>(v));
+    v = fmaxf(v, attn_xor<4>(v));
+    v = fmaxf(v, attn_xor<2>(v));
+    v = fmaxf(v, attn_xor<1>(v));
     return v;
 }
 
 __device__ __forceinline__ float wave_sum(float v)
 {
-    #pragma unroll
-    for (int i = 16; i > 0; i >>= 1) v += __shfl_xor(v, i);
+    v += attn_xor<16>(v);
+    v += attn_xor<8>(v);
+    v += attn_xor<4>(v);
+    v += attn_xor<2>(v);
+    v += attn_xor<1>(v);
     return v;
 }
 
@@ -945,7 +959,7 @@ void rdna3_attn_verify_wmma_kernel
             #pragma unroll
             for (int i = 0; i < 4; ++i) { sv[i] = sbuf[r][sub * 4 + i]; mx = fmaxf(mx, sv[i]); }
             #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
+            mx = fmaxf(mx, attn_xor<1>(mx)); mx = fmaxf(mx, attn_xor<2>(mx)); mx = fmaxf(mx, attn_xor<4>(mx));
             const float m_old = mrow[r];
             const float m_new = fmaxf(m_old, mx);
             float ps4 = 0.0f;
@@ -957,7 +971,7 @@ void rdna3_attn_verify_wmma_kernel
                 pbuf[r][sub * 4 + i] = (_Float16) p;
             }
             #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) ps4 += __shfl_xor(ps4, o);
+            ps4 += attn_xor<1>(ps4); ps4 += attn_xor<2>(ps4); ps4 += attn_xor<4>(ps4);
             if (sub == 0)
             {
                 const float alpha = m_old == -INFINITY ? 0.0f : __expf(m_old - m_new);
