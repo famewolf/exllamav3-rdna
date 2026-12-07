@@ -1176,14 +1176,6 @@ def _decode_split_body(
     q_abs = q_abs_0 + row_q
     qk_scale_log2e = scale * 1.4426950408889634
 
-    if D_REL > 0:
-        offs_rel = tl.arange(0, D_REL_PAD)
-        rel_mask = offs_rel < D_REL
-        r_base = ((batch * q_len + row_q) * n_q_heads + q_head) * D_REL
-        r_tile = tl.load(rel + r_base[:, None] + offs_rel[None, :],
-                         mask=valid_row[:, None] & rel_mask[None, :], other=0.0)
-        # Pre-scale by log2(e) once so r_tile @ bank lands directly in log2 softmax units
-        r_tile = (r_tile.to(tl.float32) * 1.4426950408889634).to(tl.float16)
 
     m = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
     l = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
