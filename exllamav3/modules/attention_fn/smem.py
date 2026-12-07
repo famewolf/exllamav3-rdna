@@ -117,3 +117,12 @@ def halving_ladder(value: int, minimum: int = 16):
         value //= 2
         cands.append(value)
     return cands
+
+
+def device_capability(device) -> tuple[int, int]:
+    """Cached compute capability (major, minor) for a CUDA/ROCm device."""
+    idx = _dev_index(device)
+    cap = _cap.get(idx)
+    if cap is None:
+        cap = _cap[idx] = torch.cuda.get_device_capability(idx)
+    return cap
