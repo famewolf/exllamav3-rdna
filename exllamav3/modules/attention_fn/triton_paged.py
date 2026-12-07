@@ -382,10 +382,17 @@ def _prep_sinks(sinks: torch.Tensor | None, n_q_heads: int, dummy: torch.Tensor)
     return sinks, True
 
 
-def _prep_per_query(sinks: torch.Tensor | None, rel_bias: torch.Tensor | None, q: torch.Tensor):
+def _prep_per_query(
+    sinks: torch.Tensor | None,
+    rel_bias: torch.Tensor | tuple | None,
+    q: torch.Tensor,
+    allow_factored: bool = False,
+    want_rev: bool = False,
+):
     """Per-query logit terms (AttnArgs.per_query): sinks as (bsz, q_len, n_q_heads) alongside or instead of
-    the per-head form, and the relative bias table (bsz, q_len, n_q_heads, extent). Returns (sinks pointer arg,
-    HAS_SINKS, SINK_ROWS, rel pointer arg, REL_EXTENT); q stands in for absent tensors"""
+    the per-head form, and the relative bias either as a materialized table (bsz, q_len, n_q_heads, extent)
+    or factored (r_states, bank_half[, bank_rev]). Returns (sinks, HAS_SINKS, SINK_ROWS, rel, rel_bank,
+    REL_EXTENT, D_REL); q stands in for absent tensors."""
     bsz, q_len, n_q_heads, _ = q.shape
     sink_rows = sinks is not None and sinks.dim() == 3
     if sink_rows:
@@ -397,15 +404,46 @@ def _prep_per_query(sinks: torch.Tensor | None, rel_bias: torch.Tensor | None, q
     else:
         sinks, has_sinks = _prep_sinks(sinks, n_q_heads, q)
     extent = 0
-    if rel_bias is not None:
+    d_rel = 0
+    rel_bank = q
+    if isinstance(rel_bias, tuple):
+        r_states = rel_bias[0]
+        bank_half = rel_bias[1]
+        bank_rev = rel_bias[2] if len(rel_bias) > 2 else None
+        if r_states.shape[:3] != (bsz, q_len, n_q_heads) or bank_half.dim() != 2 or bank_half.shape[0] != r_states.shape[3]:
+            raise ValueError("factored rel_bias must be ((bsz, q_len, n_q_heads, d_rel), (d_rel, extent)[, rev])")
+        d_rel = r_states.shape[3]
+        extent = bank_half.shape[1]
+        if r_states.dtype != torch.float16 or not r_states.is_contiguous():
+            r_states = r_states.half().contiguous()
+        if allow_factored and d_rel <= 128:
+            rel = r_states
+            if want_rev:
+                if bank_rev is None:
+                    bank_rev = bank_half.half().flip(-1).contiguous()
+                elif bank_rev.dtype != torch.float16 or not bank_rev.is_contiguous():
+                    bank_rev = bank_rev.half().contiguous()
+                rel_bank = bank_rev
+            else:
+                if bank_half.dtype != torch.float16 or not bank_half.is_contiguous():
+                    bank_half = bank_half.half().contiguous()
+                rel_bank = bank_half
+        else:
+            if bank_half.dtype != torch.float16 or not bank_half.is_contiguous():
+                bank_half = bank_half.half().contiguous()
+            rel = torch.matmul(r_states.view(-1, d_rel), bank_half).view(bsz, q_len, n_q_heads, extent)
+            d_rel = 0
+    elif rel_bias is not None:
         if rel_bias.shape[:3] != (bsz, q_len, n_q_heads):
             raise ValueError("rel_bias must have shape (bsz, q_len, n_q_heads, extent)")
         extent = rel_bias.shape[3]
         if rel_bias.dtype != torch.float16 or not rel_bias.is_contiguous():
-            rel_bias = rel_bias.half().contiguous()
+            rel = rel_bias.half().contiguous()
+        else:
+            rel = rel_bias
     else:
-        rel_bias = q
-    return sinks, has_sinks, sink_rows, rel_bias, extent
+        rel = q
+    return sinks, has_sinks, sink_rows, rel, rel_bank, extent, d_rel
 
 
 def _same_device(*tensors: torch.Tensor | None) -> bool:
@@ -2541,7 +2579,6 @@ def paged_attn_triton_prefill(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     window_left, window_right = _normalize_window(window_size)
-    sinks, has_sinks, sink_rows, rel, rel_extent = _prep_per_query(sinks, rel_bias, q)
 
     staging_slices = None
     if qc is not None:
@@ -2596,7 +2633,9 @@ def paged_attn_triton_prefill(
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
 
-    sinks, has_sinks, sink_rows, rel, rel_extent = _prep_per_query(sinks, rel_bias, q)
+    sinks, has_sinks, sink_rows, rel, rel_bank, rel_extent, d_rel = _prep_per_query(
+        sinks, rel_bias, q, allow_factored = False, want_rev = False,
+    )
     # sm_75: a prefill chunk over a dense fp16 cache (the staged window above, or the fp16 cache itself)
     # attends through SDPA / fa75 instead of the Triton kernel (util/backend.py). The direct quantized
     # kernel is kept for what the staging pass left out (short chunks below its threshold, non-causal).
