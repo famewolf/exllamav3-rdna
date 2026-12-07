@@ -437,12 +437,12 @@ class BCAttn:
                 block_n = 32
                 mult = int(os.environ.get("EXL3_RDNA3_ATTN_SPLIT_MULT", 16))
                 splits_cap = max(1, min(mult * _get_sm_count(dev) // programs, 128))
+        split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
+        if self.per_query:
+            split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
+            sig = sig | {"rel": "*fp16:16", "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr"}
+            consts = consts | dict(SINK_ROWS = True, REL_EXTENT = self.module.rel_bias.extent)
         if k_split is None:
-            split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
-            if self.per_query:
-                split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
-                sig = sig | {"rel": "*fp16:16", "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr"}
-                consts = consts | dict(SINK_ROWS = True, REL_EXTENT = self.module.rel_bias.extent)
             k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
                                       pointer_range_32 = self._pointer_range_32())
 
