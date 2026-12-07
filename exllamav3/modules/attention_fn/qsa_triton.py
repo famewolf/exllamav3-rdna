@@ -277,7 +277,7 @@ def _qsa_sparse_split_kernel(
             v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
         acc *= alpha[:, None]
         acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
-            m = m_new
+        m = m_new
 
     if FINAL:
         denom = tl.where(l == 0.0, 1.0, l)
