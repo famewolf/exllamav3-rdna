@@ -1694,7 +1694,9 @@ def paged_attn_triton_decode(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     window_left, window_right = _normalize_window(window_size)
-    sinks, has_sinks, sink_rows, rel, rel_extent = _prep_per_query(sinks, rel_bias, q)
+    sinks, has_sinks, sink_rows, rel, rel_bank, rel_extent, d_rel = _prep_per_query(
+        sinks, rel_bias, q, allow_factored = False, want_rev = False,
+    )
     per_query = sink_rows or rel_extent > 0
     split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
 
