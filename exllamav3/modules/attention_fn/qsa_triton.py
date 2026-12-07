@@ -259,8 +259,8 @@ def _qsa_sparse_split_kernel(
             k_tile = tl.load(k_ptrs, mask = valid_n[None, :], other = 0.0)
         scores = tl.dot(q_tile, k_tile) * scale
 
-            valid = valid_row[:, None] & valid_n[None, :]
-            scores = tl.where(valid, scores, -float("inf"))
+        valid = valid_row[:, None] & valid_n[None, :]
+        scores = tl.where(valid, scores, -float("inf"))
 
         m_new = tl.maximum(m, tl.max(scores, axis = 1))
         m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
@@ -269,14 +269,14 @@ def _qsa_sparse_split_kernel(
         alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
         l = l * alpha + tl.sum(p, axis = 1)
 
-            if QCV > 0:
-                # Rotated-domain values: partials stay rotated when FINAL=False
-                v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
-            else:
-                v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
-                v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
-            acc *= alpha[:, None]
-            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        if QCV > 0:
+            # Rotated-domain values: partials stay rotated when FINAL=False
+            v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
+        else:
+            v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+            v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
             m = m_new
 
     if FINAL:
