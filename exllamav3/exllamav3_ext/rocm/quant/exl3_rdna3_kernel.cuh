@@ -549,6 +549,7 @@ __device__ __forceinline__ void exl3_rdna3_unit
                     wd[j][0] = w00; wd[j][1] = w01; wd[j][2] = w10; wd[j][3] = w11;
                 }
 
+                __builtin_amdgcn_s_setprio(1);
                 #pragma unroll
                 for (int m = 0; m < ((KB_EXP & 1) ? 1 : MR); ++m)
                 {
@@ -562,6 +563,7 @@ __device__ __forceinline__ void exl3_rdna3_unit
                         acc[m][j][NACC - 1] = dot2(wd[j][3], xv.y, acc[m][j][NACC - 1]);
                     }
                 }
+                __builtin_amdgcn_s_setprio(0);
             }
         }
     }
