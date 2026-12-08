@@ -66,11 +66,6 @@ def _trace_build(m, result, kind):
 MAX_BSZ = 8
 MAX_QLEN = 16
 MAX_R = MAX_BSZ * MAX_QLEN
-
-def decode_slot_ok(bsz: int, q_len: int) -> bool:
-    """Slots of BC_Attention and BC_GatedDeltaNetSplit: batches past MAX_BSZ at shorter queries, with the row
-    count within MAX_R, which is what the statics are sized for"""
-    return bsz <= DECODE_MAX_BSZ and q_len <= MAX_QLEN and bsz * q_len <= MAX_R
 _CONV_MAX_K = 16    # taps of the conv update kernel (CONV1D_MAX_K)
 
 _kernel_cache = {}
