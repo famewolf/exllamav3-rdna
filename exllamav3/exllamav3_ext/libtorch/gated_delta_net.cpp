@@ -9,9 +9,14 @@
 #include "../gdn.cuh"
 #include "../add.cuh"
 #include <cstdlib>
+#include "../quant/bits_k.cuh"
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_rdna3_fused.cuh"
+    #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+#else
+    #include "../quant/exl3_gemv_fp32.cuh"
 #endif
+
 #if defined(USE_ROCM)
 // RDNA3: elementwise op before a matmul folded into the matmul's input transform
 static bool rdna3_fuse_env(const char* name)
@@ -20,6 +25,17 @@ static bool rdna3_fuse_env(const char* name)
     return !(e && e[0] == '0');
 }
 #endif
+
+static bool gdn_fuse_conv_enabled()
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char* e = std::getenv("EXL3_GDN_FUSE_CONV");
+        enabled = (e && *e == '0') ? 0 : 1;
+    }
+    return enabled != 0;
+}
 
 using namespace torch::indexing;
 
@@ -217,6 +233,13 @@ void BC_GatedDeltaNetSplit::set_qkvz_bundle
     qkvz_size_n = meta.select(0, 2).contiguous().to(dev);
     qkvz_n_stride = meta.select(0, 3).contiguous().to(dev);
     qkvz_had_src = meta.select(0, 4).contiguous().to(dev);
+    {
+        auto t = meta.accessor<int, 2>();
+        std::vector<int> conv_off(slices);
+        for (int j = 0; j < slices; ++j)
+            conv_off[j] = (t[0][j] == 0) ? t[1][j] : -1;
+        qkvz_conv_off = at::tensor(conv_off, at::TensorOptions().dtype(at::kInt)).to(dev);
+    }
     int width = meta[2][0].item<int>();
     qkvz_carrier = at::empty({slices, MAX_BSZ * MAX_QLEN, width}, at::TensorOptions().dtype(at::kFloat).device(dev));
     qkvz_ptrs_trellis = std::move(ptrs_trellis);
@@ -252,11 +275,105 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     {
         // Both projections as one sliced mgemm into the qkv / z statics (no biases by construction)
         TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
-        at::Tensor x3 = x.view({1, R, x.size(2)});
-        at::Tensor carrier = qkvz_carrier.narrow(1, 0, R);
-        exl3_mgemm_gr(x3, qkvz_ptrs_trellis.value(), carrier, qkvz_ptrs_suh.value(), s.qkvz_xh, qkvz_ptrs_svh.value(),
-                      c10::nullopt, c10::nullopt, qkvz_K, -1, qkvz_mcg, qkvz_mul1, -1, -1, 0, graph,
-                      1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, 2);
+        bool conv_fused = false;
+        if (gdn_fuse_conv_enabled() && (bsz == 1 || seqlen == 1) && R >= 1 && R <= 4 &&
+            x.scalar_type() == at::kHalf &&
+            conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() &&
+            conv_state.size(1) == s.qkv.size(2) &&
+            conv1d_weight.scalar_type() == at::kBFloat16 && conv1d_weight.is_contiguous() &&
+            (!conv1d_bias || (conv1d_bias->scalar_type() == at::kBFloat16 && conv1d_bias->is_contiguous())) &&
+            s.conv_out.scalar_type() == at::kBFloat16 && s.conv_out.is_contiguous() &&
+            slots.scalar_type() == at::kInt && slots.is_contiguous())
+        {
+            const BitsK bk = bits_from_K(qkvz_K);
+            const int cb = qkvz_mul1 ? 2 : (qkvz_mcg ? 1 : 0);
+            cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+#if defined(USE_ROCM)
+            if (!bk.half || exl3_rocm_half_gemv_enabled())
+            {
+                conv_fused = exl3_mgemv_multirow_conv1d_try_launch
+                (
+                    (const half*) x.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_trellis.value().data_ptr(),
+                    (void*) qkvz_carrier.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_suh.value().data_ptr(),
+                    (half*) s.qkvz_xh.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_svh.value().data_ptr(),
+                    (const int*) qkvz_size_n.data_ptr(),
+                    (void**) s.qkvz_c_ptrs.data_ptr(),
+                    (const int*) qkvz_n_stride.data_ptr(),
+                    (const int*) qkvz_had_src.data_ptr(),
+                    2,
+                    (const int*) qkvz_conv_off.data_ptr(),
+                    (void*) conv_state.data_ptr(),
+                    (const int*) slots.data_ptr(),
+                    (const void*) conv1d_weight.data_ptr(),
+                    conv1d_bias ? (const void*) conv1d_bias->data_ptr() : nullptr,
+                    (void*) s.conv_out.data_ptr(),
+                    (int) s.qkv.size(2),
+                    (int) conv_state.size(2),
+                    (int) conv1d_weight.size(1),
+                    bsz,
+                    history,
+                    R,
+                    (int) x.size(2),
+                    (int) qkvz_carrier.size(2),
+                    1,
+                    (int) qkvz_carrier.size(0),
+                    bk.half ? EXL3_HALF_BITS(bk.bits) : bk.bits,
+                    cb,
+                    x.get_device(),
+                    stream,
+                    graph
+                );
+            }
+#else
+            conv_fused = exl3_mgemm_fp32_conv1d_try_launch
+            (
+                (const half*) x.data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_trellis.value().data_ptr(),
+                (void*) qkvz_carrier.data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_suh.value().data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_svh.value().data_ptr(),
+                (const int*) qkvz_size_n.data_ptr(),
+                (void**) s.qkvz_c_ptrs.data_ptr(),
+                (const int*) qkvz_n_stride.data_ptr(),
+                (const int*) qkvz_had_src.data_ptr(),
+                (const int*) qkvz_conv_off.data_ptr(),
+                (void*) conv_state.data_ptr(),
+                (const int*) slots.data_ptr(),
+                (const void*) conv1d_weight.data_ptr(),
+                conv1d_bias ? (const void*) conv1d_bias->data_ptr() : nullptr,
+                (void*) s.conv_out.data_ptr(),
+                (int) s.qkv.size(2),
+                (int) conv_state.size(2),
+                (int) conv1d_weight.size(1),
+                bsz,
+                history,
+                R,
+                (int) x.size(2),
+                (int) qkvz_carrier.size(2),
+                1,
+                (int) qkvz_carrier.size(0),
+                bk.bits,
+                bk.half,
+                cb,
+                x.get_device(),
+                stream,
+                graph
+            );
+#endif
+            if (conv_fused)
+                AT_CUDA_CHECK(cudaPeekAtLastError());
+        }
+        if (!conv_fused)
+        {
+            at::Tensor x3 = x.view({1, R, x.size(2)});
+            at::Tensor carrier = qkvz_carrier.narrow(1, 0, R);
+            exl3_mgemm_gr(x3, qkvz_ptrs_trellis.value(), carrier, qkvz_ptrs_suh.value(), s.qkvz_xh, qkvz_ptrs_svh.value(),
+                          c10::nullopt, c10::nullopt, qkvz_K, -1, qkvz_mcg, qkvz_mul1, -1, -1, 0, graph,
+                          1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, 2);
+        }
     }
     else
     {
