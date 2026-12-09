@@ -413,6 +413,7 @@ class BCAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
+        k_split = None
         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
         if self.per_query:
             split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
