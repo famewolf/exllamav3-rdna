@@ -413,23 +413,6 @@ class BCAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
-        k_split = None
-        if ROCM and _rdna3_attn_enable and getattr(ext, "HAS_RDNA3_ATTN", False) and gfx_arch(dev).startswith("gfx11"):
-            # Same arguments and partial layout as the Triton kernel, so the Triton combine reduces its
-            # output. Covers causal full attention, no softcap / sinks, q_len <= 16, head_dim 128 / 256,
-            # fp16 or 8-bit K and V, softmax scale 1/sqrt(head_dim); reads the kv range in 32-token tiles
-            kb, vb = (self.k_bits, self.v_bits) if self.quant else (0, 0)
-            if (
-                causal and window_left < 0 and window_right < 0 and not self.softcap and
-                self.sinks is None and q_len <= 16 and hd in (128, 256) and hd_pad == hd and
-                self.v_head_dim == hd and kb == vb and kb in (0, 8) and
-                abs(float(self.sm_scale) - hd ** -0.5) < 1e-6
-            ):
-                k_split = ext.rdna3_attn_split_kernel(kb, hd, q_len, kvh, group_size)
-            if k_split is not None:
-                block_n = 32
-                mult = int(os.environ.get("EXL3_RDNA3_ATTN_SPLIT_MULT", 16))
-                splits_cap = max(1, min(mult * _get_sm_count(dev) // programs, 128))
         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
         if self.per_query:
             split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
