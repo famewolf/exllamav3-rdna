@@ -1543,7 +1543,13 @@ void gr_mix
     const half* w_p = (const half*) w.data_ptr();
 
     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
+#if defined(USE_ROCM)
+    // RDNA: rows dots (rocm/gr_dots_rdna.cuh) and the generic finalize below
+    const bool fast = false;
+    (void) smem_dec;
+#else
     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
+#endif
     const bool fold_fast = fast && yp_p != nullptr && R <= 2;
     if (yp_p != nullptr && !fold_fast)
     {
