@@ -276,6 +276,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         // Both projections as one sliced mgemm into the qkv / z statics (no biases by construction)
         TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
         bool conv_fused = false;
+        const int bsz = (int) x.size(0);
+        const int seqlen = (int) x.size(1);
         if (gdn_fuse_conv_enabled() && (bsz == 1 || seqlen == 1) && R >= 1 && R <= 4 &&
             x.scalar_type() == at::kHalf &&
             conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() &&
