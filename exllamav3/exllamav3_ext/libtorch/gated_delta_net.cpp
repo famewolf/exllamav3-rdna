@@ -28,11 +28,14 @@ static bool rdna3_fuse_env(const char* name)
 
 static bool gdn_fuse_conv_enabled()
 {
+    // Default OFF (opt-in EXL3_GDN_FUSE_CONV=1): rdna3port bench 2026-12-10 with it
+    // on showed decode collapse (code 144.6 -> 27 tok/s, prose 9-token early EOS,
+    // 62GB GTT spill) vs hisbisect; off matches upstream-direct mgemm_gr path.
     static int enabled = -1;
     if (enabled < 0)
     {
         const char* e = std::getenv("EXL3_GDN_FUSE_CONV");
-        enabled = (e && *e == '0') ? 0 : 1;
+        enabled = (e && *e == '1') ? 1 : 0;
     }
     return enabled != 0;
 }
