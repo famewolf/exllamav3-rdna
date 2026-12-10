@@ -134,7 +134,7 @@ struct BC_GatedDeltaNetSplit
     float qkvz_K = 0;
     bool qkvz_mcg = false;
     bool qkvz_mul1 = false;
-    at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_carrier;
+    at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_conv_off, qkvz_carrier;
     void set_qkvz_bundle
     (
         at::Tensor ptrs_trellis,
