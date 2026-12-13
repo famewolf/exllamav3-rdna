@@ -71,7 +71,7 @@ class Generator:
         pipelined_prefill: bool = True,
         ngram_match_min: int = 0,
         dynamic_draft_tokens: bool = False,
-        draft_confidence: float = 0.4,
+        draft_confidence: float | None = None,
         record_draft_stats: bool = False,
         ngram_corpus: str | None = None,
         hybrid_draft_tokens: int = 0,
@@ -484,6 +484,9 @@ class Generator:
             except ValueError:
                 pass
         if self.dynamic_draft and self.draft_model is not None:
+            if draft_confidence is None:
+                is_block = self.dflash_draft or self.draft_model.caps.get("block_draft", False)
+                draft_confidence = 0.25 if is_block else 0.4
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
         # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
@@ -1408,16 +1411,14 @@ class Generator:
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             draft_conf = params.get("draft_conf")
             if block:
-                # The block is drafted already: cut the verified part at the first position whose confidence
-                # falls below the calibrated threshold, taking the longest cut across rows, and keep the
-                # whole block with its scores for labelling (as iterate_draftmodel_dflash_gen)
+                # The block is drafted already: cut the verified part where the running product of
+                # estimated conditional acceptance probabilities falls below the target, taking the
+                # longest cut across rows, and keep the whole block with its scores for labelling
+                # (as iterate_draftmodel_dflash_gen)
                 window = new_ids.shape[-1]
                 if cal is not None and draft_conf is not None:
                     conf = draft_conf.float().cpu()
-                    below = conf < cal.threshold()
-                    first_below = below.int().argmax(dim = 1)
-                    cuts = torch.where(below.any(dim = 1), first_below, torch.full_like(first_below, window))
-                    window = int(cuts.max().item())
+                    window = max(cal.reach_cut(row) for row in conf.tolist())
                     self._draft_conf_round = {"ids": new_ids.cpu(), "conf": conf, "window": window}
                     if window == 0:
                         return None
@@ -1524,28 +1525,20 @@ class Generator:
         # Crop out the first token after sampling to keep batch contiguous for lm_head
         new_ids = new_ids[:, 1:]
 
-        # Confidence-calibrated truncation: cut the batch window at the first position whose
-        # drafter confidence falls below the calibrated threshold, taking the longest cut across
-        # rows (jobs wanting less just reject earlier). The full block and
-        # its scores are kept so iterate_gen can label the verified positions afterwards
+        # Confidence-calibrated truncation: every verified position costs the target a row (on a MoE
+        # target, the experts that row alone routes to), and it only pays off if everything before it
+        # is accepted. Cut the batch window where the running product of estimated conditional
+        # acceptance probabilities falls below the target, taking the longest cut across rows (jobs
+        # wanting less just reject earlier). The full block and its scores are kept so iterate_gen
+        # can label the verified positions afterwards (including position 0 via the bonus token when
+        # w_used == 0). NOTE: fork keeps the EXL3_ADAPTIVE_DRAFT env override (see __init__); upstream
+        # PR #641 final dropped it for caller-passed dynamic_draft + type defaults.
         draft_conf = params.get("draft_conf")
         if self.draft_calibrator is not None and draft_conf is not None:
             conf = draft_conf[:batch_size, 1:].float().cpu()
             ids_full = new_ids[:batch_size, :].cpu()
-            if self.adaptive_draft:
-                # EXL3_ADAPTIVE_DRAFT: every verified position costs the target a row (on a MoE target, the
-                # experts that row alone routes to), and it only pays off if everything before it is accepted.
-                # So the block is cut like a drafting loop is stopped, where a position stops being likely to
-                # yield a token, though never to fewer than 3 positions
-                cal = self.draft_calibrator
-                w_used = max(cal.reach_cut(row, min(3, window)) for row in conf[:, :window].tolist())
-            else:
-                thr = self.draft_calibrator.threshold()
-                below = conf[:, :window] < thr
-                any_below = below.any(dim = 1)
-                first_below = below.int().argmax(dim = 1)
-                cuts = torch.where(any_below, first_below, torch.full_like(first_below, window))
-                w_used = int(cuts.max().item())
+            cal = self.draft_calibrator
+            w_used = max(cal.reach_cut(row) for row in conf[:, :window].tolist())
             self._draft_conf_round = {"ids": ids_full, "conf": conf, "window": w_used}
             if w_used == 0:
                 return None
