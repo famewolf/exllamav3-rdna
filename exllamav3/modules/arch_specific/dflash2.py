@@ -11,12 +11,12 @@ fp32 before the residual add.
 
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import torch.nn.functional as F
 
 from ...model.config import Config
 from .. import Module, Linear, RMSNorm, Attention, GatedMLP
-import os
 from ...util.tensor import to2
 
 from ...ext import exllamav3_ext as ext
@@ -307,32 +307,16 @@ class DFlash2Selector(Module):
         # Host-resident mode (EXL3_DFLASH2_HOST_CB): the bulk tensor loads into CPU memory and is
         # page-locked + zero-copy aliased; no_defer because the pinned copy must be complete when
         # we take it
-        host = _dflash2_host_cb and self.device.type == "cuda"
-        ld = torch.device("cpu") if host else self.device
-        q = self.config.stc.get_tensor(f"{key}.q", ld, optional = True, no_defer = host, arena = not host)
-        if q is None:
-            cb = self.config.stc.get_tensor(key, ld, optional = True, allow_bf16 = True, no_defer = host, arena = not host)
-            if cb is None:
-                cb = self.config.stc.get_tensor(key + ".weight", ld, optional = False, allow_bf16 = True, no_defer = host, arena = not host)
-            return (self._pin_alias(key, cb) if host else cb), None
-        if self.rank != 256:
-            raise ValueError(f"{key}: quantized codebooks require rank 256 (got {self.rank})")
-        q = q.contiguous()
-        if q.size(0) != self.vocab_size:
-            raise ValueError(f"Expected {key}.q shape ({self.vocab_size}, ...), got {tuple(q.shape)}")
-        scales = self.config.stc.get_tensor(f"{key}.scales", self.device, optional = False).contiguous()
-        mins = self.config.stc.get_tensor(f"{key}.mins", self.device, optional = True)
-        if mins is not None:
-            mins = mins.contiguous()
-        out = {
-            "q": self._pin_alias(f"{key}.q", q) if host else q,
-            "scales": scales,
-            "mins": mins,
-        }
-        return None, out
+        dev = torch.device(self.device)
+        host = _dflash2_host_cb and dev.type == "cuda"
+        ld = torch.device("cpu") if host else dev
+        cb = self.config.stc.get_tensor(key, ld, optional = True, allow_bf16 = True, no_defer = host, arena = not host)
+        if cb is None:
+            cb = self.config.stc.get_tensor(key + ".weight", ld, optional = False, allow_bf16 = True, no_defer = host, arena = not host)
+        return self._pin_alias(key, cb, dev) if host else cb
 
 
-    def _pin_alias(self, key: str, t: torch.Tensor) -> torch.Tensor:
+    def _pin_alias(self, key: str, t: torch.Tensor, dev: torch.device) -> torch.Tensor:
         # Page-lock a copy of the bulk tensor and hand the kernels a zero-copy CUDA alias of
         # it (same pattern as Linear.pin_linears). The alias does not own the memory: the
         # pinned source lives in _pinned_store for the module's lifetime and doubles as the
@@ -342,9 +326,9 @@ class DFlash2Selector(Module):
         t_c = t.contiguous()
         try:
             pinned = t_c.pin_memory()
-            view = ext.pinned_cuda_view(pinned, self.device.index if self.device.index is not None else 0)
+            view = ext.pinned_cuda_view(pinned, dev.index if dev.index is not None else 0)
         except RuntimeError:
-            return t_c.to(self.device)
+            return t_c.to(dev)
         self._pinned_store[key] = pinned
         return view
 
@@ -360,9 +344,8 @@ class DFlash2Selector(Module):
     def get_tensors(self):
         t = super().get_tensors()
         if self.pred_codebook is not None:
-            t[self.key_pred] = self.pred_codebook.contiguous()
-            t[self.key_succ] = self.succ_codebook.contiguous()
-        t.update(self._pinned_store)  # host-resident mode: export the sources, not the aliases
+            t[self.key_pred] = self._pinned_store.get(self.key_pred, self.pred_codebook).contiguous()
+            t[self.key_succ] = self._pinned_store.get(self.key_succ, self.succ_codebook).contiguous()
         return t
 
     def walk(
