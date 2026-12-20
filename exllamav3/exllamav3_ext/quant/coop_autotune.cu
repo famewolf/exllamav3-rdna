@@ -467,19 +467,7 @@ void measure_stage
     {
         candidate.samples.clear();
         candidate.samples.reserve(rounds);
-        CoopKernelAutotuner::raise_smem_limit(candidate.kernel, smem);
-
-        // One untimed launch avoids first-use effects from contaminating the first measured round.
-        cuda_check(EXL3_COOP_LAUNCH
-        (
-            candidate.kernel,
-            dim3(candidate.num_sms, 1, candidate.concurrency),
-            candidate.block_dim,
-            kernel_args,
-            smem,
-            stream
-        ));
-        if (debug_autotune())
+        if (probe)
         {
             CoopKernelAutotuner::raise_smem_limit(candidate.kernel, smem);
 
