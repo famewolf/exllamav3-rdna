@@ -855,19 +855,9 @@ def _dsa_indexer_fewq_kernel(
     # programs past n_tiles retire immediately (the tail of scores holds -inf from init).
     if pid_n0 >= n_tiles:
         return
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    valid_n = offs_n < T
-    bound = tl.minimum((q_pos0 + loc + 1) // compress_rate, bound_max)
-    # Tiles within [bound, T) are causally masked for this query row: fill -inf directly
-    # without loading q/k or running the head dot (scores may hold stale values from a
-    # longer prior context or uninitialized memory).
-    if pid_n * BLOCK_N >= bound:
-        neg_inf = tl.full((BLOCK_N,), -float("inf"), scores.dtype.element_ty)
-        tl.store(scores + r * S_stride + offs_n, neg_inf, mask = valid_n)
-        return
-    offs_d = tl.arange(0, D_i)
-    offs_h = tl.arange(0, H_pad)
-    valid_h = offs_h < H_i
+    bound = tl.maximum(tl.minimum((q_pos0 + loc + 1) // compress_rate, bound_max), 0)
+    active_tiles = tl.minimum(n_tiles, tl.cdiv(bound, BLOCK_N))
+    r_stride = r.to(tl.int64) * S_stride
 
     if pid_n0 < active_tiles:
         offs_d = tl.arange(0, D_i)
@@ -877,8 +867,37 @@ def _dsa_indexer_fewq_kernel(
                      mask = valid_h[:, None], other = 0.0)                     # (H_pad, D)
         wh = tl.load(w + r * H_i + offs_h, mask = valid_h, other = 0.0).to(tl.float32)
 
-    acc = tl.where(offs_n < bound, acc, -float("inf"))
-    tl.store(scores + r * S_stride + offs_n, acc.to(scores.dtype.element_ty), mask = valid_n)
+        for pid_n in range(pid_n0, active_tiles, num_n):
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            valid_n = offs_n < T
+            if EPP > 0:
+                if EPP % BLOCK_N == 0:
+                    phys = tl.load(block_table + (pid_n * BLOCK_N) // EPP)
+                    if DEBUG_BOUNDS:
+                        tl.device_assert((phys >= 0) & (phys < DEBUG_PAGES), "dsa_fewq: pool page OOB")
+                    k_rows = phys.to(tl.int64) * EPP + (pid_n * BLOCK_N) % EPP + tl.arange(0, BLOCK_N)
+                else:
+                    phys = tl.load(block_table + offs_n // EPP, mask = valid_n, other = 0)
+                    if DEBUG_BOUNDS:
+                        tl.device_assert(tl.where(valid_n, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_fewq: pool page OOB")
+                    k_rows = phys.to(tl.int64) * EPP + offs_n % EPP
+            else:
+                k_rows = offs_n.to(tl.int64)
+            k = tl.load(k_idx + k_rows[:, None] * D_i + offs_d[None, :],
+                        mask = valid_n[:, None], other = 0.0)                  # (N, D)
+            logits = tl.dot(qh, tl.trans(k))                                   # (H_pad, N)
+            acc = tl.sum(tl.maximum(logits, 0.0) * wh[:, None], axis = 0) * scale
+            acc = tl.where(offs_n < bound, acc, -float("inf"))
+            tl.store(scores + r_stride + offs_n, acc.to(scores.dtype.element_ty), mask = valid_n)
+
+    # Tiles within [active_tiles, n_tiles) are causally masked for this query row: fill -inf
+    # directly (scores may hold stale values from a longer prior context).
+    mask_start = pid_n0 + tl.cdiv(tl.maximum(active_tiles - pid_n0, 0), num_n) * num_n
+    if mask_start < n_tiles:
+        neg_inf = tl.full((BLOCK_N,), -float("inf"), scores.dtype.element_ty)
+        for pid_n in range(mask_start, n_tiles, num_n):
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            tl.store(scores + r_stride + offs_n, neg_inf, mask = offs_n < T)
 
 
 @triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])

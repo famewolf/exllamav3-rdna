@@ -2,7 +2,7 @@ import math
 import os
 
 import torch
-from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, DECODE_MAX_BSZ, attn_decode_config, gfx_arch
+from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, DECODE_MAX_BSZ, attn_decode_config
 
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
@@ -50,11 +50,6 @@ while building the path raise.
 """
 
 bc_attn_enable = os.environ.get("EXL3_BC_ATTN", "1") != "0"
-
-# RDNA3 (gfx11): HIP flash-decoding split kernels (rocm/rdna3_attn.cu) in place of the Triton split kernel
-# for the plain causal full-attention case; EXL3_RDNA3_ATTN=0 keeps Triton. EXL3_RDNA3_ATTN_SPLIT_MULT sets
-# the kv splits per CU (default 16, cap 128 splits per program)
-_rdna3_attn_enable = os.environ.get("EXL3_RDNA3_ATTN", "1") != "0"
 
 # EXL3_BC_ATTN_TRACE=1: print build/decline per module/layer (activation check for A/B tests)
 _bc_trace = os.environ.get("EXL3_BC_ATTN_TRACE", "0") != "0"
@@ -549,31 +544,29 @@ class BCAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
-        k_split = None
-        if ROCM and _rdna3_attn_enable and getattr(ext, "HAS_RDNA3_ATTN", False) and gfx_arch(dev).startswith("gfx11"):
-            # Same arguments and partial layout as the Triton kernel, so the Triton combine reduces its
-            # output. Covers causal full attention, no softcap / sinks, q_len <= 16, head_dim 128 / 256,
-            # fp16 or 8-bit K and V, softmax scale 1/sqrt(head_dim); reads the kv range in 32-token tiles
-            kb, vb = (self.k_bits, self.v_bits) if self.quant else (0, 0)
-            if (
-                causal and window_left < 0 and window_right < 0 and not self.softcap and
-                self.sinks is None and q_len <= 16 and hd in (128, 256) and hd_pad == hd and
-                self.v_head_dim == hd and kb == vb and kb in (0, 8) and
-                abs(float(self.sm_scale) - hd ** -0.5) < 1e-6
-            ):
-                k_split = ext.rdna3_attn_split_kernel(kb, hd, q_len, kvh, group_size)
-            if k_split is not None:
-                block_n = 32
-                mult = int(os.environ.get("EXL3_RDNA3_ATTN_SPLIT_MULT", 16))
-                splits_cap = max(1, min(mult * _get_sm_count(dev) // programs, 128))
         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
         if self.per_query:
+            # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
+            rb = self.module.rel_bias
+            d_rel = rb.d_rel
+            d_rel_pad = max(16, triton.next_power_of_2(d_rel))
+            if q_len > 1 and not _HAS_GATHER:
+                raise BCKernelTooLarge("BC_Attention: factored rel_bias with q_len > 1 requires tl.gather")
+            t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if q_len > 1 else 16
+            if q_len > 1 and not ROCM:
+                split_warps, split_stages = 8, 1
             split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
-            sig = sig | {"rel": "*fp16:16", "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr"}
-            consts = consts | dict(SINK_ROWS = True, REL_EXTENT = self.module.rel_bias.extent)
-        if k_split is None:
-            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                      pointer_range_32 = self._pointer_range_32())
+            sig = sig | {
+                "rel": "*fp16:16", "rel_bank": "*fp16:16",
+                "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr",
+                "D_REL": "constexpr", "D_REL_PAD": "constexpr", "T_W": "constexpr",
+            }
+            consts = consts | dict(
+                SINK_ROWS = True, REL_EXTENT = rb.extent,
+                D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
+            )
+        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+                                  pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
@@ -813,10 +806,20 @@ class BCAttn:
                     | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
                     dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
 
+                k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
+                    {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
+                     "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
+                     "num_pages_per_row": "i32", "append_len": "i32"}
+                    | {n: "constexpr" for n in (
+                        "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
+                    dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
+                         attn_factor = float(rope.attn_factor),
+                         eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
+                    pointer_range_32 = pr32)
+
         wts = scores = pool_idx = indices = dsa_arr = None
         k_fewq = k_expand = k_sp_split = k_sp_combine = None
         fewq_gy = splits = split_len = programs = 0
-        pr32 = self._pointer_range_32()
         if regime == 1:
             mr = 1 if bsz > 1 else 0
             bnd_t = "*i32:16" if mr else "i32"
@@ -849,14 +852,15 @@ class BCAttn:
                      S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
                      BLOCK_N = 128, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
                      DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
-            fewq_gy = s_max // 128
+            fewq_gy = fewq_grid_y(dev, R, s_max // 128)
 
-            k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
-                {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": bnd_t}
-                | {n: "constexpr" for n in (
-                    "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
-                dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
-                     TAIL = 1, SEQ = q_len, MULTIROW = mr, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
+            if not self.qsa_dsa:
+                k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
+                    {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": bnd_t}
+                    | {n: "constexpr" for n in (
+                        "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
+                    dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
+                         TAIL = 1, SEQ = q_len, MULTIROW = mr, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
 
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
@@ -910,6 +914,7 @@ class BCAttn:
             k_fewq, k_expand, k_sp_split, k_sp_combine,
             fewq_gy, splits, split_len, programs,
             dsa_arr,
+            dsa_qin, dsa_knorm, k_dsa_q_norm, k_dsa_k_norm,
         )
 
     # ---- Hot block cache (sysmem-offloaded QSA layer) ------------------------------------------
@@ -967,7 +972,7 @@ class BCAttn:
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:
-                if not causal:
+                if not causal or position_ids is not None:
                     return None
                 regime = 1
                 if bsz == 1:

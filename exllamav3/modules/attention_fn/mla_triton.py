@@ -931,6 +931,7 @@ def _mla_prefill_mha_kernel(
     lo_ok = offs_lo < D_nope_lo
     offs_r = tl.arange(0, D_r if D_r > 0 else 1)
     offs_v = tl.arange(0, D_v)
+    qk_scale_log2e = scale * 1.4426950408889634
 
     sb = head * s_len + offs_m
     if tile_init != 0:
@@ -945,8 +946,13 @@ def _mla_prefill_mha_kernel(
 
     if n_hi > 0:
         qb = q + ((q_row0 + offs_m[:, None]) * n_q_heads + head) * QK_DIM
-        q_n = tl.load(qb + offs_nope[None, :],
-                      mask = valid_m[:, None] & nope_ok[None, :], other = 0.0)
+        q_n0 = tl.load(qb + offs_hi[None, :], mask = valid_m[:, None], other = 0.0)
+        if D_nope_lo_pad > 0:
+            if D_nope_lo_pad > D_nope_lo:
+                q_n1 = tl.load(qb + D_nope_hi + offs_lo[None, :],
+                               mask = valid_m[:, None] & lo_ok[None, :], other = 0.0)
+            else:
+                q_n1 = tl.load(qb + D_nope_hi + offs_lo[None, :], mask = valid_m[:, None], other = 0.0)
         if D_r > 0:
             q_p = tl.load(qb + D_nope + offs_r[None, :], mask = valid_m[:, None], other = 0.0)
 
@@ -954,14 +960,22 @@ def _mla_prefill_mha_kernel(
             offs_n = n0 + tl.arange(0, BLOCK_N)
             in_r = offs_n < n_hi
 
-            kt = tl.load(k_nope + offs_n[None, :] * (n_q_heads * D_nope) + head * D_nope + offs_nope[:, None],
-                         mask = in_r[None, :] & nope_ok[:, None], other = 0.0)
-            scores = tl.dot(q_n, kt)
+            k_n0 = tl.load(k_nope + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + offs_hi[None, :],
+                           mask = in_r[:, None], other = 0.0)
+            scores = tl.dot(q_n0, tl.trans(k_n0))
+            if D_nope_lo_pad > 0:
+                if D_nope_lo_pad > D_nope_lo:
+                    k_n1 = tl.load(k_nope + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + D_nope_hi + offs_lo[None, :],
+                                   mask = in_r[:, None] & lo_ok[None, :], other = 0.0)
+                else:
+                    k_n1 = tl.load(k_nope + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + D_nope_hi + offs_lo[None, :],
+                                   mask = in_r[:, None], other = 0.0)
+                scores = tl.dot(q_n1, tl.trans(k_n1), acc = scores)
             if D_r > 0:
-                kt_pe = tl.load(k_pe + offs_n[None, :] * D_r + offs_r[:, None],
-                                mask = in_r[None, :], other = 0.0)
-                scores = tl.dot(q_p, kt_pe, acc = scores)
-            scores = scores * scale
+                k_p = tl.load(k_pe + offs_n[:, None] * D_r + offs_r[None, :],
+                              mask = in_r[:, None], other = 0.0)
+                scores = tl.dot(q_p, tl.trans(k_p), acc = scores)
+            scores = scores * qk_scale_log2e
 
             valid = valid_m[:, None] & in_r[None, :]
             if tile_masked != 0:
@@ -970,14 +984,14 @@ def _mla_prefill_mha_kernel(
 
             m_new = tl.maximum(m, tl.max(scores, axis = 1))
             m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-            p = tl.exp(scores - m_exp[:, None])
-            p = tl.where(valid, p, 0.0)
-            alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
             l = l * alpha + tl.sum(p, axis = 1)
 
             v_t = tl.load(v + offs_n[:, None] * (n_q_heads * D_v) + head * D_v + offs_v[None, :],
                           mask = in_r[:, None], other = 0.0)
-            acc = acc * alpha[:, None] + tl.dot(p.to(v_t.dtype), v_t)
+            acc *= alpha[:, None]
+            acc = tl.dot(p.to(v_t.dtype), v_t, acc)
             m = m_new
 
     if tile_final != 0:
