@@ -96,6 +96,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     const bool cuda_only = true;
 #endif
     m.attr("HAS_GR_MIX_TILED") = true;          // gr_mix_tiled, gr_mix_tiled_slices
+    m.attr("HAS_GR_MIX_CUDA") = cuda_only;      // gr_mix_norm_apply, gr_mix_silu_post, gr_mix_gate_upx
     m.attr("HAS_DET_GEMM") = true;              // routing_gemm_det, det_quant_weight, det_math_test
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_INT8_PREFILL") = cuda_only;     // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, had_r_128_dequant_int32
@@ -145,7 +146,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("dsa_topk", &dsa_topk, "dsa_topk");
     m.def("dsa_topk_tile", &dsa_topk_tile, "dsa_topk_tile");
     m.def("dsa_topk_merge_tiles", &dsa_topk_merge_tiles, "dsa_topk_merge_tiles");
-    m.def("hc_mix", &hc_mix, "hc_mix");
+    m.def("hc_mix", &hc_mix, "hc_mix",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("transpose_comb") = true);
     m.def("hc_mix_carry", &hc_mix_carry, "hc_mix_carry");
     m.def("hc_mix_nocomb", &hc_mix_nocomb, "hc_mix_nocomb");
     m.def("ple_gate", &ple_gate, "ple_gate");
@@ -157,8 +161,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu, "ngram_gather_wait_cpu");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
+    py::class_<NgramRowCache>(m, "NgramRowCache")
+        .def(py::init<int64_t, int64_t, int64_t>(),
+             py::arg("num_rows"), py::arg("row_bytes"), py::arg("budget_bytes"))
+        .def("lookup", &NgramRowCache::lookup, py::arg("uids"), py::arg("out"))
+        .def("commit", &NgramRowCache::commit,
+             py::arg("miss_idx"), py::arg("miss_uids"), py::arg("miss_out"), py::arg("out") = c10::nullopt)
+        .def("filter_uncached", &NgramRowCache::filter_uncached, py::arg("uids"))
+        .def("clear", &NgramRowCache::clear)
+        .def_property_readonly("cap", &NgramRowCache::cap)
+        .def_property_readonly("row_bytes", &NgramRowCache::row_bytes)
+        .def_property_readonly("direct", &NgramRowCache::direct)
+        .def_property_readonly("cms_bytes", &NgramRowCache::cms_bytes)
+        .def_property_readonly("total_bytes", &NgramRowCache::total_bytes)
+        .def_property_readonly("hits", &NgramRowCache::hits)
+        .def_property_readonly("misses", &NgramRowCache::misses);
     m.def("hc_head", &hc_head, "hc_head");
-    m.def("hc_mix_fused", &hc_mix_fused, "hc_mix_fused");
+    m.def("hc_mix_fused", &hc_mix_fused, "hc_mix_fused",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("transpose_comb") = true);
     m.def("dequant_blocks", &dequant_blocks, "dequant_blocks");
     m.def("hc_mix_num_chunks", &hc_mix_num_chunks, "hc_mix_num_chunks");
     m.def("hc_apply", &hc_apply, "hc_apply");
@@ -168,9 +191,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
     m.def("gr_mix_tiled", &gr_mix_tiled, "gr_mix_tiled");
     m.def("gr_mix_tiled_slices", &gr_mix_tiled_slices, "gr_mix_tiled_slices");
+    m.def("gr_mix_norm_apply", &gr_mix_norm_apply, "gr_mix_norm_apply",
+          py::arg("s3"), py::arg("y_prev"), py::arg("post_prev"),
+          py::arg("w_h"), py::arg("xw_out"), py::arg("eps"));
+    m.def("gr_mix_silu_post", &gr_mix_silu_post, "gr_mix_silu_post",
+          py::arg("dm"), py::arg("t_out"), py::arg("post_out"), py::arg("H"));
+    m.def("gr_mix_gate_upx", &gr_mix_gate_upx, "gr_mix_gate_upx",
+          py::arg("t_in"), py::arg("upx_h"), py::arg("xw_in"), py::arg("mixed_out"));
     m.def("routing_std", &routing_std, "routing_std");
     m.def("routing_gemm_det", &routing_gemm_det, "routing_gemm_det");
     m.def("det_quant_weight", &det_quant_weight, "det_quant_weight");
+    m.def("det_quant_upx", &det_quant_upx, "det_quant_upx");
     m.def("det_math_test", &det_math_test, "det_math_test");
     m.def("routing_std_logits", &routing_std_logits, "routing_std_logits",
           py::arg("scores"), py::arg("topk_indices"), py::arg("topk_weights"),
@@ -187,6 +218,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pg_gather_small", &pg_gather_small, "pg_gather_small");
     m.def("pg_all_reduce", &pg_all_reduce, "pg_all_reduce");
     m.def("pg_all_reduce_cpu", &pg_all_reduce_cpu, "pg_all_reduce_cpu");
+    m.def("pg_all_reduce_direct", &pg_all_reduce_direct, "pg_all_reduce_direct");
+    m.def("pg_all_reduce_direct_resid_rmsnorm", &pg_all_reduce_direct_resid_rmsnorm, "pg_all_reduce_direct_resid_rmsnorm");
     m.def("run_cpu_reduce_jobs", &run_cpu_reduce_jobs, "run_cpu_reduce_jobs");
     m.def("end_cpu_reduce_jobs", &end_cpu_reduce_jobs, "end_cpu_reduce_jobs");
 
@@ -238,6 +271,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_moe_cpu_has_avx512_bw", &exl3_moe_cpu_has_avx512_bw, "exl3_moe_cpu_has_avx512_bw");
     m.def("exl3_moe_cpu_has_avx512_vnni", &exl3_moe_cpu_has_avx512_vnni, "exl3_moe_cpu_has_avx512_vnni");
     m.def("exl3_moe_cpu_has_avx512_vbmi", &exl3_moe_cpu_has_avx512_vbmi, "exl3_moe_cpu_has_avx512_vbmi");
+    m.def("exl3_moe_cpu_active_tier", &exl3_moe_cpu_active_tier, "exl3_moe_cpu_active_tier");
+    m.def("exl3_moe_cpu_active_tier_display", &exl3_moe_cpu_active_tier_display, "exl3_moe_cpu_active_tier_display");
+    m.def("exl3_moe_cpu_supported_tiers", &exl3_moe_cpu_supported_tiers, "exl3_moe_cpu_supported_tiers");
+    m.def("exl3_moe_cpu_select_tier", &exl3_moe_cpu_select_tier, "exl3_moe_cpu_select_tier");
+    m.def("exl3_moe_cpu_benchmark_tiers", &exl3_moe_cpu_benchmark_tiers, "exl3_moe_cpu_benchmark_tiers",
+          py::arg("threads"), py::arg("k") = 2048, py::arg("n") = 1024, py::arg("K") = 4.0,
+          py::arg("swizzled") = true, py::arg("select_best") = true,
+          py::call_guard<py::gil_scoped_release>());
     m.def("exl3_moe_cpu_swizzle_group", &exl3_moe_cpu_swizzle_group, "exl3_moe_cpu_swizzle_group");
     m.def("exl3_moe_cpu_planar_layout", &exl3_moe_cpu_planar_layout, "exl3_moe_cpu_planar_layout");
     m.def("exl3_mgemm", &exl3_mgemm, "exl3_mgemm",
@@ -250,6 +291,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hgemm", &hgemm, "hgemm");
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
+    m.def("igemm_recon", &igemm_recon, "igemm_recon");
+    m.def("igemm_had_dequant", &igemm_had_dequant, "igemm_had_dequant");
+    m.def("reconstruct_int8_slice", &reconstruct_int8_slice, "reconstruct_int8_slice");
+    m.def("had_r_128_quant_int8", &had_r_128_quant_int8, "had_r_128_quant_int8");
+    m.def("act_mul_had_r_128_quant_int8", &act_mul_had_r_128_quant_int8, "act_mul_had_r_128_quant_int8");
+    m.def("had_r_128_dequant_int32", &had_r_128_dequant_int32, "had_r_128_dequant_int32");
 #if !defined(USE_ROCM)
     m.def("hgemm_ragged", &hgemm_ragged, "hgemm_ragged");
     m.def("hgemm_f16acc", &hgemm_f16acc, "hgemm_f16acc");
@@ -287,6 +334,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("log_floor") = 0.0f);
     m.def("gelu_mul", &gelu_mul, "gelu_mul");
     m.def("relu2_mul", &relu2_mul, "relu2_mul");
+    m.def("clamped_relu2_mul", &clamped_relu2_mul, "clamped_relu2_mul");
     m.def("relu_mul", &relu_mul, "relu_mul");
     m.def("xielu", &xielu, "xielu");
     m.def("add_sigmoid_gate", &add_sigmoid_gate, "add_sigmoid_gate");
@@ -299,6 +347,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
     m.def("gated_delta_net_fused_op_2", &gated_delta_net_fused_op_2, "gated_delta_net_fused_op_2");
+    m.def("gdp_ba_gate_op", &gdp_ba_gate_op, "gdp_ba_gate_op");
+    m.def("gdp_expand_conv", &gdp_expand_conv, "gdp_expand_conv");
+    m.def("gdp_expand_qkv", &gdp_expand_qkv, "gdp_expand_qkv");
     m.def("cuda_recurrent_gated_delta_rule", &cuda_recurrent_gated_delta_rule, "cuda_recurrent_gated_delta_rule",
           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
           py::arg("slots"), py::arg("history"), py::arg("slots_in") = py::none());
@@ -328,6 +379,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         .def(py::init<uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int>(),
              py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg("prefix"), py::arg("tstride") = 1);
     m.def("batched_conv_rewind", &batched_conv_rewind, py::arg("jobs"), py::arg("device_index"));
+    py::class_<RewindLayer>(m, "RewindLayer")
+        .def(py::init([](int device_index, uintptr_t conv, int conv_cols, int conv_k, uintptr_t qkv, uintptr_t g, uintptr_t beta,
+                         int qkv_dim, int g_dim, uintptr_t state, uintptr_t D, int kind, int num_k_heads, int num_v_heads,
+                         int k_head_dim, int v_head_dim, bool state_half, int step_qkv_dim, int steps_per_token)
+            { return RewindLayer{device_index, conv, conv_cols, conv_k, qkv, g, beta, qkv_dim, g_dim, state, D, kind,
+                                 num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_half,
+                                 step_qkv_dim, steps_per_token}; }),
+            py::kw_only(), py::arg("device_index"), py::arg("conv"), py::arg("conv_cols"), py::arg("conv_k"), py::arg("qkv"),
+            py::arg("g"), py::arg("beta"), py::arg("qkv_dim"), py::arg("g_dim"), py::arg("state"), py::arg("D"),
+            py::arg("kind"), py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"),
+            py::arg("v_head_dim"), py::arg("state_half"),
+            py::arg("step_qkv_dim") = 0, py::arg("steps_per_token") = 1);
+    m.def("rewind_recurrent_layers", &rewind_recurrent_layers, "rewind_recurrent_layers");
     m.def("batched_scan_replay", &batched_scan_replay, py::arg("jobs"), py::arg("device_index"), py::arg("kind"),
           py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"), py::arg("v_head_dim"),
           py::arg("state_half") = false);
@@ -364,6 +428,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("dequant_cache_paged_window", &dequant_cache_paged_window, "dequant_cache_paged_window");
 
     m.def("count_inf_nan", &count_inf_nan, "count_inf_nan");
+    m.def("count_inf_nan_rows", &count_inf_nan_rows, "count_inf_nan_rows",
+          py::arg("x"), py::arg("inf_nan"),
+          py::arg("row_finite") = py::none(), py::arg("bad_rows") = py::none(),
+          py::arg("zero_bad_inplace") = false);
+    m.def("syrk_packed_add", &syrk_packed_add, "syrk_packed_add");
+    m.def("moe_capture_experts", &moe_capture_experts, "moe_capture_experts");
     m.def("histogram", &histogram, "histogram");
 
     m.def("blocksparse_mlp_routing", &blocksparse_mlp_routing, "blocksparse_mlp_routing");

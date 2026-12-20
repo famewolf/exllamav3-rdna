@@ -309,7 +309,7 @@ def test_weighted_copy_rejected_when_stale(device):
     R = 4
     x = torch.randn(1, R, 4, D, device = device) * 3.0
     y = torch.randn(1, R, D, device = device, dtype = torch.half)
-    params = {}
+    params = {"backend": True}
     a.apply_(x, y, torch.rand(1, R, 4, device = device), None, params)
     ref_post, ref_mixed = b._mix_ref(x)
     # same site, different stream tensor (a moved copy): must not use the entry

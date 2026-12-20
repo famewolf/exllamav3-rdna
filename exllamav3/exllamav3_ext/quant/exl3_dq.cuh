@@ -406,13 +406,11 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     }
     else if constexpr (bits == 5)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_5bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 6)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_6bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 7)
     {

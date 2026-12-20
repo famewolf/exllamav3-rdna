@@ -6,9 +6,11 @@ import heapq
 import json
 import logging
 import os
+import platform
 import shutil
 import sqlite3
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -116,11 +118,130 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
 
 def _raw(t: torch.Tensor) -> memoryview:
     """The bytes of a host tensor of any dtype (bf16 included) without a copy"""
-    return memoryview(t.contiguous().view(torch.uint8).numpy())
+    return memoryview(t.contiguous().reshape(-1).view(torch.uint8).numpy())
 
 
 def _itemsize(dtype_name: str) -> int:
     return torch.empty((), dtype = getattr(torch, dtype_name)).element_size()
+
+
+_LINUX_IOPRIO_SET_SYSCALL = {
+    "x86_64": 251, "amd64": 251,
+    "aarch64": 30, "arm64": 30, "riscv64": 30,
+    "ppc64le": 273, "ppc64": 273,
+    "s390x": 282,
+}
+_SYNC_FILE_RANGE_WAIT_BEFORE = 1
+_SYNC_FILE_RANGE_WRITE = 2
+_BG_WRITE_CHUNK = 4 * 1024 * 1024   # 4 MiB writeback window for paced Linux background writes
+_libc_sfr = False                    # lazily resolved libc.sync_file_range (or None if unavailable)
+
+
+def _get_sync_file_range():
+    global _libc_sfr
+    if _libc_sfr is False:
+        _libc_sfr = None
+        if sys.platform.startswith("linux"):
+            try:
+                import ctypes
+                libc = ctypes.CDLL("libc.so.6", use_errno = True)
+                fn = libc.sync_file_range
+                fn.argtypes = (ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint)
+                fn.restype = ctypes.c_int
+                _libc_sfr = fn
+            except Exception:
+                pass
+    return _libc_sfr
+
+
+def _set_writer_bg_priority():
+    """Lower the calling writer thread's I/O and CPU priority so write-behind yields to foreground reads."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32")
+            k32.GetCurrentThread.restype = ctypes.c_void_p
+            k32.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+            k32.SetThreadPriority(k32.GetCurrentThread(), 0x00010000)   # THREAD_MODE_BACKGROUND_BEGIN
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6", use_errno = True)
+            # On Linux/NPTL, setpriority(PRIO_PROCESS, 0, ...) and ioprio_set(IOPRIO_WHO_PROCESS, 0, ...)
+            # apply to the calling thread only, leaving the main decode thread untouched
+            libc.setpriority.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_int)
+            libc.setpriority.restype = ctypes.c_int
+            libc.setpriority(0, 0, 19)
+            nr = _LINUX_IOPRIO_SET_SYSCALL.get(platform.machine().lower())
+            if nr is not None:
+                libc.syscall.argtypes = (ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+                libc.syscall.restype = ctypes.c_long
+                # Try IOPRIO_CLASS_IDLE (3 << 13); fall back to lowest best-effort (2 << 13 | 7)
+                if libc.syscall(nr, 1, 0, 3 << 13) != 0:
+                    libc.syscall(nr, 1, 0, (2 << 13) | 7)
+        except Exception:
+            pass
+
+
+def _write_bg(f, file_offset: int, buf, pace: bool):
+    """Write buf at file_offset; when pace=True on Linux, initiate chunked async writeback and drop
+    cleaned pages from the OS page cache so write-behind does not burst the NVMe or evict hot read caches."""
+    mv = memoryview(buf)
+    if mv.nbytes == 0:
+        return
+    if mv.ndim != 1 or mv.format != "B":
+        mv = mv.cast("B")
+    n = len(mv)
+    if not pace or not sys.platform.startswith("linux"):
+        f.seek(file_offset)
+        f.write(mv)
+        return
+    fd = f.fileno()
+    sfr = _get_sync_file_range()
+    fadvise = getattr(os, "posix_fadvise", None)
+    fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    f.seek(file_offset)
+    if n <= _BG_WRITE_CHUNK:
+        f.write(mv)
+        f.flush()
+        try:
+            if sfr is not None:
+                sfr(fd, file_offset, n, _SYNC_FILE_RANGE_WRITE)
+            if fadvise is not None and fadv_dontneed is not None:
+                fadvise(fd, 0, 0, fadv_dontneed)
+        except OSError:
+            pass
+        return
+    prev_off = -1
+    prev_len = 0
+    pos = 0
+    while pos < n:
+        end = min(pos + _BG_WRITE_CHUNK, n)
+        chunk_len = end - pos
+        chunk_off = file_offset + pos
+        f.write(mv[pos:end])
+        f.flush()
+        try:
+            if sfr is not None:
+                sfr(fd, chunk_off, chunk_len, _SYNC_FILE_RANGE_WRITE)
+                if prev_off >= 0:
+                    sfr(fd, prev_off, prev_len, _SYNC_FILE_RANGE_WAIT_BEFORE)
+                    if fadvise is not None and fadv_dontneed is not None:
+                        fadvise(fd, prev_off, prev_len, fadv_dontneed)
+            elif fadvise is not None and fadv_dontneed is not None and prev_off >= 0:
+                fadvise(fd, prev_off, prev_len, fadv_dontneed)
+        except OSError:
+            pass
+        prev_off = chunk_off
+        prev_len = chunk_len
+        pos = end
+    if fadvise is not None and fadv_dontneed is not None:
+        try:
+            fadvise(fd, 0, 0, fadv_dontneed)
+        except OSError:
+            pass
 
 
 def _tensor_placeholders(struct) -> list[dict]:
@@ -348,6 +469,9 @@ class DiskPageCache:
         self._ready_states = deque()
         self.min_state_distance = int(min_state_distance)
         self._deferred_release: dict[int, tuple] = {}     # id(stash) -> (stash, release fn)
+        # Releases the writer thread could not run itself (see _state_written): waiting to be run
+        # by the main thread, which is the only thread allowed on the tensor-parallel pipes
+        self._deferred_ready: deque = deque()
         self._promotions = 0                              # reads in flight
         self.max_promotions = max(2, cpu_tier.max_slots // 4)
 
@@ -397,6 +521,7 @@ class DiskPageCache:
         self._report_time = time.time()
         self._activity_time = 0.0
 
+        self._bg_io = os.environ.get("EXL3_DISK_CACHE_BG_IO", "1") != "0"
         self._load_index()
         self._reclaim_root()
         self._scan_siblings()
@@ -1107,6 +1232,7 @@ class DiskPageCache:
         release_after_write. With force = True, the spacing test (min_state_distance) does not apply: the
         caller writes the last checkpoint of a chain (see Generator.flush_cache_to_disk).
         """
+        self.drain_deferred_releases()      # main thread, and the moment the freed buffers are reused
         if phash in self.states or phash in self.pending_states or not self._can_write():
             return False
         if not force and not self._spaced(phash, stashed.get("position", 0)):
@@ -1568,6 +1694,11 @@ class DiskPageCache:
     # -- writer thread -----------------------------------------------------------------------------------------
 
     def _writer_loop(self):
+        # Write-behind runs at background I/O (and CPU/memory) priority so it yields the disk to
+        # foreground reads (streamed n-gram tables, cache restores) instead of colliding with decode;
+        # EXL3_DISK_CACHE_BG_IO=0 keeps normal priority
+        if self._bg_io:
+            _set_writer_bg_priority()
         conn = self._connect()
         try:
             while True:
@@ -1789,8 +1920,7 @@ class DiskPageCache:
         if slab is not None:
             # This process's part of the image: the local slab, at the front
             with open(tmp, "r+b") as f:
-                f.seek(data_offset)
-                f.write(memoryview(slab.numpy()))
+                _write_bg(f, data_offset, slab.numpy(), self._bg_io)
         if markers is not None:
             # The ranks' chunks are still landing; finished by _poll_tp_waits
             self._tp_waits.append(("page", phash, markers, (prev_hash, size, tmp, path)))
@@ -1877,8 +2007,7 @@ class DiskPageCache:
             data_offset = layout["data_offset"]
         with open(tmp, "r+b") as f:
             for offset, tensor in layout["local"]:
-                f.seek(data_offset + offset)
-                f.write(_raw(tensor))
+                _write_bg(f, data_offset + offset, _raw(tensor), self._bg_io)
         if layout["markers"] is not None:
             self._tp_waits.append(("state", phash, layout["markers"], (tmp, path, size, stashed.get("position", 0))))
             return
@@ -1910,7 +2039,21 @@ class DiskPageCache:
             return
         deferred = self._deferred_release.pop(id(stashed), None)
         if deferred is not None:
-            deferred[1](deferred[0])
+            # Writer thread. The release is the recurrent cache's own, and it dispatches on the
+            # tensor-parallel command pipes to drop the ranks' copy of the stash; only the main
+            # thread may touch those pipes, so park it for the main thread instead of running it here
+            self._deferred_ready.append(deferred)
+
+
+    def drain_deferred_releases(self):
+        """Run the stash releases the writer thread parked (see _state_written). Call from the
+        main thread; every release that was deferred still runs, just not from the writer."""
+        while True:
+            with self._lock:
+                if not self._deferred_ready:
+                    return
+                stashed, release_fn = self._deferred_ready.popleft()
+            release_fn(stashed)
 
 
     # -- read path ---------------------------------------------------------------------------------------------
@@ -1973,6 +2116,7 @@ class DiskPageCache:
         sides into the ranks' recurrent caches under fresh handles (dispatched and waited for here, on the
         main thread). None if not on disk or unreadable.
         """
+        self.drain_deferred_releases()      # main thread; see _state_written
         if phash in self.pending_states:
             return self.pending_states[phash]
         if phash not in self.states:
@@ -2142,6 +2286,7 @@ class DiskPageCache:
         self._enqueue(("stop", ev))     # held behind any rank transfer still in flight
         ev.wait()
         self._writer.join()
+        self.drain_deferred_releases()
         for stashed, fn in list(self._deferred_release.values()):
             fn(stashed)
         self._deferred_release.clear()

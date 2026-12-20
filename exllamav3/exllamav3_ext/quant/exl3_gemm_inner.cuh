@@ -12,10 +12,12 @@
 // faster at bsz 1 on RTX 3090 together with the codebook.cuh IMUL change (see benchmarks/exl3_m1_bench).
 // Max observed error vs fp32 accumulation is ~1% of output RMS at k=4096, well below quantization noise.
 // Only enabled for sm_86 for now; unvalidated on other archs where fp32-acc HMMA is also half rate.
+#ifndef EXL3_GEMM_H_ACC
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
     #define EXL3_GEMM_H_ACC 1
 #else
     #define EXL3_GEMM_H_ACC 0
+#endif
 #endif
 
 // TILESIZE_M == 16 is the dense / decode shape: one m16 row fragment, A fragments double-buffered
@@ -379,14 +381,14 @@ void exl3_gemm_kernel_inner
                 }
                 else
                 {
-                    float* sh_red = sh_c + (FRAGS_N_PER_WARP * 4 * TILEBLOCKS_M) * t;
+                    float4* sh_red = reinterpret_cast<float4*>(sh_c) + (FRAGS_N_PER_WARP * TILEBLOCKS_M * 32) * warp_id + lane_id;
                     #pragma unroll
                     for (int m = 0; m < TILEBLOCKS_M; ++m)
                         #pragma unroll
                         for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                         {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) *sh_red++ = frag_c[m][n][j];
+                            *sh_red = make_float4(frag_c[m][n][0], frag_c[m][n][1], frag_c[m][n][2], frag_c[m][n][3]);
+                            sh_red += 32;
                         }
                 }
             }
@@ -409,14 +411,18 @@ void exl3_gemm_kernel_inner
                 }
                 else
                 {
-                    float* sh_red = sh_c + (FRAGS_N_PER_WARP * 4 * TILEBLOCKS_M) * t;
+                    const float4* sh_red = reinterpret_cast<const float4*>(sh_c) + (FRAGS_N_PER_WARP * TILEBLOCKS_M * 32) * warp_id + lane_id;
                     #pragma unroll
                     for (int m = 0; m < TILEBLOCKS_M; ++m)
                         #pragma unroll
                         for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                         {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) frag_c[m][n][j] += *sh_red++;
+                            float4 v = *sh_red;
+                            sh_red += 32;
+                            frag_c[m][n][0] += v.x;
+                            frag_c[m][n][1] += v.y;
+                            frag_c[m][n][2] += v.z;
+                            frag_c[m][n][3] += v.w;
                         }
                 }
             }
@@ -635,33 +641,56 @@ void exl3_gemm_kernel_inner
         }
     };
 
-    // A block's partial sum of a column, to and from its slot: rows below EXL3_SLOT_ROWS only, so the
-    // fragments' first row pair
+    // A block's partial sum of a column, to and from its slot (up to EXL3_SLOT_ROWS = 16 rows)
     auto write_slot = [&] (int slot)
     {
         const int r0 = lane_id / 4;
-        if (r0 >= size_m) return;
-        float* dst = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N) + r0 * TILESIZE_N
-                     + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
-        #pragma unroll
-        for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+        const int r1 = r0 + 8;
+        float* base = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N)
+                      + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
+        if (r0 < size_m)
         {
-            dst[n * 8] = frag_c[0][n][0];
-            dst[n * 8 + 1] = frag_c[0][n][1];
+            float* dst0 = base + r0 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+                *(float2*) (dst0 + n * 8) = make_float2(frag_c[0][n][0], frag_c[0][n][1]);
+        }
+        if (r1 < size_m)
+        {
+            float* dst1 = base + r1 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+                *(float2*) (dst1 + n * 8) = make_float2(frag_c[0][n][2], frag_c[0][n][3]);
         }
     };
 
     auto read_slot = [&] (int slot)
     {
         const int r0 = lane_id / 4;
-        if (r0 >= size_m) return;
-        const float* src = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N) + r0 * TILESIZE_N
-                           + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
-        #pragma unroll
-        for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+        const int r1 = r0 + 8;
+        const float* base = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N)
+                            + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
+        if (r0 < size_m)
         {
-            frag_c[0][n][0] += src[n * 8];
-            frag_c[0][n][1] += src[n * 8 + 1];
+            const float* src0 = base + r0 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                float2 v = *(const float2*) (src0 + n * 8);
+                frag_c[0][n][0] += v.x;
+                frag_c[0][n][1] += v.y;
+            }
+        }
+        if (r1 < size_m)
+        {
+            const float* src1 = base + r1 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                float2 v = *(const float2*) (src1 + n * 8);
+                frag_c[0][n][2] += v.x;
+                frag_c[0][n][3] += v.y;
+            }
         }
     };
 

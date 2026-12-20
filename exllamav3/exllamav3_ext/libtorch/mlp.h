@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include <memory>
 #include <vector>
 #include <pybind11/pybind11.h>
 namespace py = pybind11;
@@ -8,7 +9,9 @@ namespace py = pybind11;
 #include "linear.h"
 #include "../graph.cuh"
 
-#define MAX_BSZN 8   // must match MAX_BSZN in blocksparse_mlp.h / BlockSparseMLP.py
+// Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
+// modules/mlp.py. Which batches take those paths is DECODE_MAX_BSZ (util/backend.py)
+#define MAX_BSZN 32
 
 // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
 // as two separate GEMV/GEMM calls -- for num_tokens > 1 these go directly through exl3_gemm_gr
@@ -37,9 +40,15 @@ struct BC_GatedMLP
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
 
-    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (num_tokens==1 behaves exactly as
-    // the original dedicated bsz-1 path)
+    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (LoRA off / none attached);
+    // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
     Graph graph_bszN[MAX_BSZN];
+    std::unique_ptr<Graph> graph_bszN_lora[MAX_BSZN];
+
+    bool any_lora() const
+    {
+        return (gate && gate->has_lora()) || (up && up->has_lora()) || (down && down->has_lora());
+    }
 
     // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
     // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
@@ -102,13 +111,15 @@ struct BC_GatedMLP
         const at::Tensor& x,
         at::Tensor& d,
         int num_tokens,
+        bool active_lora,
         Graph* graph
     );
 
     void run_bszN
     (
         const at::Tensor& x,
-        at::Tensor& d
+        at::Tensor& d,
+        bool use_lora = true
     );
 };
 
@@ -126,6 +137,7 @@ struct BC_MLP
     bool act_silu;
     bool act_gelu;
     bool act_relu2;
+    bool act_clamped_relu2;
     std::shared_ptr<BC_LinearEXL3> up;
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
@@ -133,6 +145,12 @@ struct BC_MLP
     int out_size;                   // exact width of d
 
     Graph graph_bsz1;
+    std::unique_ptr<Graph> graph_bsz1_lora;
+
+    bool any_lora() const
+    {
+        return (up && up->has_lora()) || (down && down->has_lora());
+    }
 
     BC_MLP
     (
@@ -147,7 +165,8 @@ struct BC_MLP
         std::shared_ptr<BC_LinearEXL3> _down,
         float _act_limit,
         int _hidden_size,
-        int _out_size
+        int _out_size,
+        bool _act_clamped_relu2 = false
     ) :
         xp          (std::move(_xp)),
         u           (std::move(_u)),
@@ -156,6 +175,7 @@ struct BC_MLP
         act_silu    (_act_silu),
         act_gelu    (_act_gelu),
         act_relu2   (_act_relu2),
+        act_clamped_relu2 (_act_clamped_relu2),
         up          (_up),
         down        (_down),
         act_limit   (_act_limit),
@@ -167,12 +187,14 @@ struct BC_MLP
     (
         const at::Tensor& x,
         at::Tensor& d,
+        bool active_lora,
         Graph* graph
     );
 
     void run_bsz1
     (
         const at::Tensor& x,
-        at::Tensor& d
+        at::Tensor& d,
+        bool use_lora = true
     );
 };

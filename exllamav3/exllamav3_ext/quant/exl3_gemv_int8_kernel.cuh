@@ -54,8 +54,8 @@ namespace cg_gemv = cooperative_groups;
 #define NUM_THREADS 256
 
 // ---------------------------------------------------------------------------------------------------------
-// Extract 8 packed 16-bit trellis windows for positions t0..t0+7 as masked uint32s. Index math copied
-// from the corresponding paths in exl3_dq.cuh (dq8_aligned_*, dq8, dq4, dq2x2).
+// Unsigned-x-signed dp4a helper and register-streaming extractors (generic K extraction uses
+// DqLaneMeta + dq_extract_w8_pre from exl3_dq.cuh).
 
 __device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c)
 {
@@ -600,13 +600,13 @@ __device__ __forceinline__ void gemv_int8_pair_row
 (
     const uint32_t* blockA, const uint32_t* blockB,
     const uint32_t* as_kb,             // sh_as + (kb << 4)
-    int slice_stride, int c2, int t0,
+    int slice_stride, int c2, const DqLaneMeta<bits, HALF>& dq_meta,
     int* ia0, int* ia1, int* ib0, int* ib1,
     int* ja0, int* ja1, int* jb0, int* jb1
 )
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    ext8w<bits, HALF>(blockA, t0, w0, w1, w2, w3, w4, w5, w6, w7);
+    dq_extract_w8_pre<bits, HALF>(blockA, dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
     w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
     w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
     #pragma unroll
@@ -639,7 +639,7 @@ __device__ __forceinline__ void gemv_int8_pair_row
         }
     }
 
-    ext8w<bits, HALF>(blockB, t0, w0, w1, w2, w3, w4, w5, w6, w7);
+    dq_extract_w8_pre<bits, HALF>(blockB, dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
     w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
     w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
     #pragma unroll
@@ -768,6 +768,7 @@ __device__ __forceinline__ void gemv_int8_unit_narrow
     int nbp = nb256 * 8 + warp;
     const int row_stride = size_n / 16 * TWORDS;
     const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) nbp * (2 * TWORDS);
+    const DqLaneMeta<bits, HALF> dq_meta(lane);
     int c2 = 2 * (lane & 3);
     int ia0[M] = {}, ia1[M] = {}, ib0[M] = {}, ib1[M] = {};
     int ja0[M] = {}, ja1[M] = {}, jb0[M] = {}, jb1[M] = {};
@@ -776,7 +777,7 @@ __device__ __forceinline__ void gemv_int8_unit_narrow
     {
         const uint32_t* blockA = bp + (size_t) kb * row_stride;
         gemv_int8_pair_row<bits, M, residual, HALF>(blockA, blockA + TWORDS,
-            sh_as + (kb << 4), slice_stride, c2, lane << 3,
+            sh_as + (kb << 4), slice_stride, c2, dq_meta,
             ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
     }
     gemv_int8_pair_tail<M, residual, atomic>(accs, acc_stride, nbp, lane, size_n, ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
@@ -821,6 +822,7 @@ __device__ __forceinline__ void gemv_int8_unit_smem
     #pragma unroll
     for (int r = 0; r < D - 1; ++r) stage_row(r);
 
+    const DqLaneMeta<bits, HALF> dq_meta(lane);
     int c2 = 2 * (lane & 3);
     int ia0[M] = {}, ia1[M] = {}, ib0[M] = {}, ib1[M] = {};
     int ja0[M] = {}, ja1[M] = {}, jb0[M] = {}, jb1[M] = {};
@@ -834,7 +836,7 @@ __device__ __forceinline__ void gemv_int8_unit_smem
 
         const uint32_t* blockA = sb + (kb % D) * pairwords;
         gemv_int8_pair_row<bits, M, residual, HALF>(blockA, blockA + TWORDS,
-            sh_as + (kb << 4), slice_stride, c2, lane << 3,
+            sh_as + (kb << 4), slice_stride, c2, dq_meta,
             ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
     }
     gemv_int8_pair_tail<M, residual, atomic>(accs, acc_stride, nbp, lane, size_n, ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);

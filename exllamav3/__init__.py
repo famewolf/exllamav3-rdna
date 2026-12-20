@@ -7,6 +7,11 @@ import os
 # however early the host touches the device
 os.environ.setdefault("ROCPROFILER_REGISTER_ENABLED", "0")
 
+# Triton 3.9 warns when TRITON_DEFAULT_FP_FUSION is unset and will flip the default to disabled
+# in Triton 3.10 (disabling FP contraction / passing --fmad=false to ptxas). Keep FMA fusion
+# enabled unless explicitly overridden; deterministic TP paths use C++/CUDA/HIP kernels, not Triton
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 try:
     import torch
 except ImportError as e:
@@ -36,7 +41,9 @@ def _default_allocator_settings():
     PYTORCH_HIP_ALLOC_CONF or PYTORCH_ALLOC_CONF is left alone as well.
     """
     import os, sys
-    if "PYTORCH_CUDA_ALLOC_CONF" in os.environ or sys.platform == "win32":
+    if sys.platform == "win32":
+        return
+    if "PYTORCH_ALLOC_CONF" in os.environ or "PYTORCH_CUDA_ALLOC_CONF" in os.environ:
         return
     if torch.version.hip:
         if os.environ.get("EXL3_EXPANDABLE_SEGMENTS") != "1":

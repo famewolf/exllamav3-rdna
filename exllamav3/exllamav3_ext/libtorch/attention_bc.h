@@ -32,6 +32,7 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
         bool,
         std::shared_ptr<BC_LinearEXL3>,
         c10::optional<at::Tensor>,
+        std::shared_ptr<BC_LinearFP16>,
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
@@ -91,6 +92,7 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("gate_softplus"),
     py::arg("g_proj"),
     py::arg("g_weight"),
+    py::arg("g_proj_fp16"),
     py::arg("qg_ptrs_trellis"),
     py::arg("qg_ptrs_suh"),
     py::arg("qg_ptrs_svh"),
@@ -140,6 +142,33 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("compress_ratio"),
     py::arg("raw_plane"),
     py::arg("pool_plane")
+)
+.def("set_dsa", &BC_Attention::set_dsa,
+    py::arg("q_in_norm_w"),
+    py::arg("q_in_norm_b"),
+    py::arg("wq_b_w"),
+    py::arg("wk_w"),
+    py::arg("k_norm_w"),
+    py::arg("k_norm_b"),
+    py::arg("weights_w"),
+    py::arg("norm_eps"),
+    py::arg("n_heads"),
+    py::arg("head_dim"),
+    py::arg("topk"),
+    py::arg("pool_plane")
+)
+.def("set_hot", &BC_Attention::set_hot,
+    py::arg("hot_k"),
+    py::arg("hot_v"),
+    py::arg("hot_k_scales"),
+    py::arg("hot_v_scales"),
+    py::arg("slot_of"),
+    py::arg("owner"),
+    py::arg("stamp"),
+    py::arg("claim"),
+    py::arg("state"),
+    py::arg("misses"),
+    py::arg("vbt")
 )
 .def("configure_slot", &BC_Attention::configure_slot,
     py::arg("bsz"),
@@ -242,5 +271,6 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("xv") = c10::nullopt,
     py::arg("conv_state") = c10::nullopt,
     py::arg("conv_slots") = c10::nullopt,
-    py::arg("clip_positions") = c10::nullopt
+    py::arg("clip_positions") = c10::nullopt,
+    py::arg("use_lora") = true
 );

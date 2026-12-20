@@ -249,8 +249,15 @@ class LinearEXL3:
         rows = x.numel() // shape[-1]
         out_shape = shape[:-1] + (self.out_features,)
         x = x.view(rows, self.in_features)
-        y = torch.empty(out_shape, dtype = out_dtype or self.default_out_dtype, device = x.device)
 
+        if self._int8_prefill_eligible() and x.dtype == torch.half:
+            xc = x if x.is_contiguous() else x.contiguous()
+            xq = g_tensor_cache.get_scratch(xc.device, rows * self.in_features, torch.int8, "int8_xq", rows).view(rows, self.in_features)
+            row_scales = g_tensor_cache.get_scratch(xc.device, rows, torch.float32, "int8_rs", rows)
+            ext.had_r_128_quant_int8(xc, xq, row_scales, self.suh, 1.0)
+            return self.reconstruct_igemm_quantized(xq, row_scales, out_shape, out_dtype)
+
+        y = torch.empty(out_shape, dtype = out_dtype or self.default_out_dtype, device = x.device)
         y_ = y.view(rows, self.out_features)
 
         if self._int8_prefill_eligible() and x.dtype == torch.half:
@@ -299,10 +306,13 @@ class LinearEXL3:
                 self.in_features % 128 == 0 and self.out_features % 128 == 0
                 and not no_fused_reconstruct
             )
+            # On sm_80+ CUDA, MMA reconstruct_had_slice costs ~1.2x plain reconstruct (vs
+            # ~2.5-4x for the SIMT path on < sm_80 / ROCm), shifting breakeven down to ~128 rows
+            self._fused_reconstruct_min_rows = (
+                128 if (not ROCM and compute_capability(self.trellis.device) >= (8, 0)) else 1024
+            )
 
-        # The fused kernel costs ~4x plain reconstruct (k*n-proportional) while the saved
-        # had launches scale with rows*(k+n); breakeven is rows ~400-900 across shapes
-        use_fused = self._fused_reconstruct and rows >= 1024
+        use_fused = self._fused_reconstruct and rows >= self._fused_reconstruct_min_rows
 
         if use_fused:
             xh = x
@@ -445,7 +455,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split(local_context, exported, plan, split):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]
@@ -499,7 +508,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split_n(local_context, exported, plan, splits, dbg = False):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]

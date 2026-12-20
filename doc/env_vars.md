@@ -18,7 +18,6 @@ A few defaults differ between the CUDA and ROCm builds. They are collected in
 | `EXL3_MOE_FUSED_ROWS` | `128` | `512` | the RDNA fused MoE kernel tiles the rows itself |
 | `EXL3_MOE_BATCH_RECON` | `1` | `0` | same |
 | `EXL3_MOE_MTILE` | `1` | `0` | same (no 32 / 64-row instances of the RDNA kernel) |
-| `EXL3_HC_FOLD` | `0` | `1` | the per-launch cost dominates the mHC decode kernels on RDNA |
 
 ## Attention
 
@@ -85,14 +84,24 @@ shared experts with 128-aligned widths and no post-norm. Under tensor parallelis
 expert is placed whole on one rank (its contribution enters the all-reduce from that rank only)
 rather than split across ranks. Set to `0` to keep the separate graph and the tensor split.
 
-### `EXL3_HC_FOLD` (default: `0` on CUDA, `1` on ROCm)
+### `EXL3_MOE_SHARED_STREAM` (default: unset / auto)
+
+Whether MoE decode runs the shared expert on a dedicated non-blocking auxiliary stream so it
+overlaps routing and routed MoE execution before joining `main_stream` prior to the routed
+merge. When unset (auto), the aux stream is used for pure-GPU MoE on both CUDA and ROCm, and
+disabled for ROCm CPU-split decode where cross-stream `hipEvent` synchronization stalls behind
+`hipStreamWaitValue64` (issue #706). Set to `0` to force single-stream execution everywhere, or `1`
+to force the aux stream everywhere (including ROCm CPU-split decode).
+
+### `EXL3_HC_FOLD` (default: `1`)
 
 Launch-count folds for the mHC hyper-connection sites (DeepSeek V4, GLM 5.3) at decode row counts
-(up to 32 rows): a site's residual update (`hc_apply`) is deferred and run inside the next site's
-mix kernel, and the RMSNorm that follows a mix runs inside the mix's finalize kernel, two launches
-fewer per site. The folded kernels repeat the unfused kernels' arithmetic in the same order, so
-the outputs are bit-identical either way (`tests/test_hc_fold.py`). On by default on ROCm, where
-the per-launch cost is a large part of these small kernels; `1` enables it on CUDA as well.
+(up to 8 rows on CUDA, 32 on ROCm): a site's residual update (`hc_apply`) is deferred and run inside
+the next site's mix kernel, and the RMSNorm that follows a mix runs inside the mix's finalize
+kernel, two launches fewer per site. The folded kernels repeat the unfused kernels' arithmetic in
+the same order, so the outputs are bit-identical either way (`tests/test_hc_fold.py`). The row cap
+is higher on ROCm, where the per-launch cost is a larger part of these small kernels. Set to `0` to
+run the unfused launches.
 
 ### `EXL3_GR_MIX_TILED` (default: `1`)
 
@@ -281,14 +290,6 @@ Prefill strategy for MLA layers: `mha` up-projects past latent tiles from the co
 and attends in MHA form (~2.8× fewer FLOPs per query-past pair); `absorbed` restores the
 single-kernel absorbed-form prefill for A/B testing.
 
-### `EXL3_PREFER_FA2` (default: `0`)
-
-Put the flash-attn-2 backends ahead of the built-in Triton attention kernels in the dispatch
-order. flash-attn is an optional dependency; when it is not installed, this switch is ignored
-(with a warning) and the built-in kernels serve everything. The Triton kernels match or beat
-FA2 across supported hardware and cover more cases (quantized caches, head dims > 256,
-attention sinks); this switch exists for A/B comparison.
-
 ## EXL3 GEMM / GEMV
 
 ### `EXL3_GEMV` (default: `1`)
@@ -414,12 +415,41 @@ clamps grids to one block per WGP, which is what the API returns anyway for the 
 gfx1100 and gfx1201. Set higher to allow more blocks per WGP, or `0` to trust the API. The fused
 MoE kernel has its own bound (`EXL3_ROCM_MOE_BPS=1` forces one block per WGP there).
 
+### `EXL3_ROCM_MOE_INT8` (ROCm; default: `1` on RDNA4 (gfx12), `0` on RDNA3 (gfx11))
+
+INT8 WMMA mainloop for the pipelined fused MoE kernel (`EXL3_ROCM_MOE_PIPE`), for `mul1` experts at
+integer rates up to 5 bpw and half-integer rates up to 3.5 bpw. Activations are quantized to per-row
+`int8` and the trellis decodes straight to `int8` weights inside the kernel, and the matmul runs on
+`v_wmma_i32_16x16x16_iu8`. On RDNA4 INT8 WMMA runs at twice the FP16 rate; on RDNA3 it runs at the
+FP16 rate, so the path saves only operand bandwidth there and is off by default. `1` forces it on
+for any gfx11/gfx12 target (other targets are unaffected), `0` keeps the FP16 mainloop for all rows.
+Dense layers and single-expert MoE calls follow `EXL3_INT8_PREFILL` instead.
+
+### `EXL3_ROCM_MOE_INT8_MIN_ROWS` (ROCm; default: `49`)
+
+Fewest rows an expert batch needs before it takes the `EXL3_ROCM_MOE_INT8` mainloop; smaller
+batches stay on the FP16 mainloop.
+
 ### `EXL3_DEBUG_AUTOTUNE` (default: unset)
 
 Print every GEMM autotune candidate (shape, LDS, blocks per WGP before and after the clamp, grid)
 and synchronize after each probe and measurement launch, naming it first, so a launch that never
 completes is identified instead of hanging silently. Autotune-only; it does not affect tuned
 launches.
+
+## Runtime LoRA
+
+### `EXL3_LORA_GRAPH` (default: `1`)
+
+Apply attached runtime LoRA adapters (`LoRA.from_directory()`) inside the captured C++/CUDA decode graphs (`BC_Attention`, `BC_GatedDeltaNetSplit`, `BC_GatedMLP`, `BC_MLP`, and `BC_BlockSparseMLP` shared experts) via `BC_LoRA`. Keeps adapted decode on the graphed path with zero overhead when no adapter is attached. Set to `0` to force adapted modules onto the unfused per-linear Python path (useful as an A/B reference).
+
+### `EXL3_MOE_LORA_BANK` (default: `1`)
+
+Batch routed-expert runtime LoRA deltas in `BlockSparseMLP` for decode-sized batches by stacking a layer's uniform-shape expert `A`/`B` tensors into contiguous `[E, r, in]` / `[E, r, out]` views (`_ExpertLoRABank`). Up to 64 `(token, expert)` assignments (and always when `num_experts > 128`) it gathers active experts with `index_select` + `bmm`; above that up to `EXL3_MOE_LORA_BANK_MAX` it uses dense masked `addmm_`. Set to `0` to run the per-expert Python loop everywhere.
+
+### `EXL3_MOE_LORA_BANK_MAX` (default: `256`)
+
+Maximum total `(token, expert)` assignments per layer routed through `_ExpertLoRABank` before handing back to the per-expert loop (prefill-sized batches where each active expert already has enough rows for efficient GEMMs).
 
 ## Sampling
 
@@ -531,19 +561,51 @@ Experts packed per weight-staging batch (one stage job, one DMA, and, below
 the structural size of the job descriptor's expert-id array; raising the ceiling itself costs
 only a small amount of shared-memory overprovisioning, not runtime.
 
-### `EXL3_MOE_CPU_MAX_ISA` (default: unset, auto-detect)
+### `EXL3_MOE_CPU_TIER` (default: `auto`)
+
+Selects the CPU MoE kernel tier:
+
+- `auto` (default): runs a sub-1s mini-benchmark across all SIMD tiers supported by the current CPU
+  (using each tier's packed trellis layout and the worker's pinned thread pool at the model's shape
+  and bitrate) when the CPU MoE worker starts, and locks both parent and worker to the fastest tier.
+  Skipped immediately when only one SIMD tier is available.
+- `heuristic`: selects the highest supported non-split-K tier statically (`vbmi` > `vnni` > `bw` >
+  `avx_vnni` > `avx2` > `scalar`) without benchmarking (the previous default behavior).
+- `vbmi`, `vnni` (`avx512`), `bw` (`avx512bw`), `avx_vnni` (`avx-vnni`), `avx_vnni_sk`, `avx2`,
+  `avx2_sk`, `scalar`: pins a specific kernel tier directly (falls back to `heuristic` if
+  unsupported on the current CPU or capped by `EXL3_MOE_CPU_MAX_ISA`).
+  - `avx_vnni` / `avx_vnni_sk`: 256-bit VEX AVX-VNNI (`vpdpbusd`) over the band-2 planar layout
+    (Intel Alder/Raptor/Meteor Lake, Zen 5).
+  - `avx2_sk` / `avx_vnni_sk`: split-K along `k` for small-shape decode work balance on the band-2
+    planar layout (automatically evaluated alongside non-split-K in `auto` mode).
+
+### `EXL3_MOE_POOL_SPIN_US` (default: `4000`)
+
+Wall-clock spin budget in microseconds that CPU MoE worker pool threads spin before parking between
+dispatches (on Linux, transitioning into graduated naps; on Windows, parking via `WaitOnAddress`
+with a Dekker wakeup handshake so hot-spinning workers avoid `WakeByAddressAll` syscalls). Set to
+`0` to park immediately after the brief intra-layer `PAUSE` window.
+
+### `EXL3_MOE_CLANG_CL` (default: unset)
+
+Windows build option (setup.py and the JIT build): path to a `clang-cl.exe` that compiles the CPU MoE
+kernel units (`exllamav3_ext/cpu/moe_mul1*.cpp`) in place of `cl.exe`; every other unit is unchanged.
+
+### `EXL3_MOE_CPU_MAX_ISA` (default: unset)
 
 Caps the CPU kernel's runtime ISA detection at `scalar`, `avx2`, `bw`/`avx512bw`,
 `vnni`/`avx512`, or `vbmi`, for testing a lower-tier kernel path on hardware that supports
-better. The `bw` tier covers AVX-512F/BW/VL hardware without VNNI (Skylake-SP/X: 1st-gen Xeon
+better. When set without `EXL3_MOE_CPU_TIER`, defaults tier selection to `heuristic` (capped at
+this level) so test suites and scripts exercise the exact capped tier; set
+`EXL3_MOE_CPU_TIER=auto` alongside it to benchmark only tiers up to this cap. The `bw` tier covers
+AVX-512F/BW/VL hardware without VNNI (Skylake-SP/X: 1st-gen Xeon
 Scalable, Core-X), which previously fell through to `avx2`: the `vnni` dword kernel with the
 AVX2 tier's vpmaddubsw/vpmaddwd accumulate, ~1.5x the `avx2` tier's cold-expert decode
 throughput on a Xeon Gold 6148. The `vbmi` tier
 (AVX512-VBMI byte-gather state extraction, Zen 4+ / Ice Lake+; Cascade/Cooper Lake have VNNI
 without VBMI and stay on the `vnni` tier) is 15-70% faster than the dword scheme depending on
 bitrate. Never upgrades past what the CPU actually supports; unrecognized values are ignored.
-Read once per process (parent and worker independently), so it must be set before either is
-started. The `scalar` tier disables packed weight layouts; `avx2` has its own layout rules (see
+The `scalar` tier disables packed weight layouts; `avx2` has its own layout rules (see
 `EXL3_MOE_CPU_SWIZZLE`).
 
 ### `EXL3_MOE_CPU_WIDE` (default: `1`)
@@ -599,7 +661,7 @@ can first occur when packed experts stream to the GPU. This is why fractional pa
 explicit and default-off. Set the flag before starting both parent and worker; changing this
 load-time policy requires fresh processes and a model reload.
 
-### `EXL3_MOE_MEMOPS` (default: `1`)
+### `EXL3_MOE_MEMOPS` (default: `1`, ROCm: `0`)
 
 The parent enqueues its wait/publish handshake with the worker as CUDA stream memory operations
 (`cuStreamWaitValue32`/`WriteValue32`, front-end executed: no SM occupancy, no per-op launch
@@ -607,6 +669,10 @@ cost) rather than the older spin-wait kernels. Set to `0` to force the kernel fa
 around specifically because the memop path is not yet exercised on Windows. The kernel path's
 30-second stall timeout does not apply to the memop path; a dead worker there is instead detected
 by a host-side watchdog that unblocks any pending wait.
+
+On ROCm the default is `0`: with `hipStreamWriteValue64`/`hipStreamWaitValue64` the slot copies are not reliably
+ordered against the flags, so the worker or the GPU can read data from before the handoff (wrong logits under
+whole-layer offload, test_moe_offload `layer`). The flag kernels are exact there and no slower.
 
 ### `EXL3_MOE_STREAM_DEBUG` (default: `0`)
 
@@ -947,7 +1013,10 @@ damage, so it becomes the straggler at every per-phase barrier. The default work
 this many cores free, and once the worker has started the host process is confined to them (both
 SMT siblings), whether or not the workers are pinned. If an explicit thread count
 covers every core, the host is confined to the SMT siblings no worker uses instead, so it never
-shares a logical processor with a worker. Measured on a 12-core Ryzen 9 7900X with an RTX 4090
+shares a logical processor with a worker. On hybrid CPUs whose trailing physical cores have no
+SMT (e.g. Intel 12th–14th gen P+E processors), free P-cores are preferred over E-cores, falling
+back to P-core SMT siblings when workers occupy every P-core so the latency-critical host thread
+is not confined to slow E-cores. Measured on a 12-core Ryzen 9 7900X with an RTX 4090
 (Qwen3.8-Flash-Next, 408 of 512 experts per layer on the CPU): decode 11–32 tok/s with the host
 unpinned, 30–36 tok/s with a reserved core. The placement is planned once per process, from the
 first worker started; workers spawned later (draft model, reload) restore the original mask before
@@ -955,6 +1024,13 @@ pinning. `0` disables the reservation and the pinning. Windows applies the mask 
 (single processor group only; boxes with more than 64 logical processors are left unpinned with a
 notice); Linux pins every current thread, and later threads inherit it. Never fails a load: OS
 errors print a notice and leave the host unpinned.
+
+### `EXL3_MOE_HOST_LPS` (default: unset)
+
+Comma-separated list of logical processor indices (e.g. `1,3,5`) to pin the host process to when
+CPU MoE offload starts, overriding the automatic placement from `EXL3_MOE_HOST_CORES` (including
+when `EXL3_MOE_HOST_CORES=0` or on non-SMT hybrid CPUs). Invalid values print a notice and leave
+the host unpinned. On Windows, indices must fall within a single 64-LP processor group (`0..63`).
 
 ### `EXL3_MOE_HANDOFF_PROF` (default: unset)
 
@@ -965,7 +1041,11 @@ Enable GPU/CPU handoff profiling, for debug purposes.
 ### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`, ROCm: `0`)
 
 Use expandable segments for all Torch allocations. Opt out with a value of 0 or by explicitly
-setting `PYTORCH_CUDA_ALLOC_CONF`.
+setting `PYTORCH_ALLOC_CONF` or its CUDA alias `PYTORCH_CUDA_ALLOC_CONF`.
+
+On ROCm it is off unless set to `1`: where the driver cannot reserve virtual address ranges, every
+allocation after the first fails as out of memory. With `1` it is turned on like on CUDA, unless the
+allocator is configured through `PYTORCH_HIP_ALLOC_CONF` or `PYTORCH_ALLOC_CONF`.
 
 On ROCm it is off unless set to `1`: where the driver cannot reserve virtual address ranges, every
 allocation after the first fails as out of memory. With `1` it is turned on like on CUDA, unless the
@@ -991,7 +1071,10 @@ is tens of GB, and streaming costs little on SSD-class storage (decode is latenc
 ~30 rows/token; prefill gathers are batched). Set to `0` to hold the table in RAM — worthwhile
 only when the table lives on high-latency storage (e.g. HDD, where per-row seeks make streaming
 unusable). Also settable per load via `config.infer_params.ngram_stream_from_disk` or
-`--ngram_ram` in `model_init`-based scripts.
+`--ngram_ram` in `model_init`-based scripts. Under tensor parallelism the rank that owns the table
+follows the main process's setting (and `EXL3_NGRAM_LOCK` / `--ngram_lock`): it reads the table into its
+own RAM at load. Under TP decode the owner's row gathers sit on the critical path (the other ranks wait at
+the PLE broadcast), so holding the table in RAM can pay off there even on fast storage.
 
 ### `EXL3_NGRAM_LOCK` (default: `0`)
 
@@ -1003,6 +1086,26 @@ hard limit when that suffices; `ulimit -l unlimited`, `LimitMEMLOCK=infinity` fo
 services) or the interpreter needs `CAP_IPC_LOCK`; this is checked before the table loads. Also
 `--ngram_lock` / `-ngl` in `model_init`-based scripts.
 
+### `EXL3_NGRAM_CACHE_MB` (default: `0` on Linux/POSIX, `256` on Windows)
+
+Default for `Config.infer_params.ngram_cache_mb`: bounded C++ RAM cache (in MiB) for a
+disk-streamed n-gram embedding table (`EXL3_NGRAM_STREAM=1`). Uses a 4-way set-associative
+LFU-victim cache with 4-bit decayed Count-Min Sketch (TinyLFU) admission so frequently used
+n-grams stay resident and resist eviction during one-off prefill scans.
+
+Defaults to `256` on Windows, where unbuffered streaming (`FILE_FLAG_NO_BUFFERING`) bypasses the
+OS file cache so every cache hit avoids a direct random NVMe read, and to `0` on Linux/POSIX,
+where warm `preadv2(RWF_NOWAIT)` / `mmap` reads from the OS page cache already match or beat the
+cache at typical steady-state hit rates (set e.g. `256` or `512` on Linux if host RAM is too
+tight to keep active table pages warm in the OS page cache).
+
+Clamped to the table's row count (switching automatically to collision-free direct indexing when
+the full table fits) and to available host memory minus `EXL3_HOST_MEM_RESERVE_MB` so it cannot
+OOM a memory-constrained host. When an auxiliary `scale` table is present, the budget is split
+proportionally between the two tables. Forwarded to the owning rank under tensor parallelism (and
+skipped on the TP coordinator during export, or when `--ngram_ram` / `--ngram_lock` holds the
+table in RAM). Set to `0` to disable explicitly on any platform.
+
 ### `EXL3_EMBED_STREAM` (default: `0`)
 
 Default for `Config.infer_params.embed_stream_from_disk`: stream the token embedding table from
@@ -1011,6 +1114,18 @@ RAM. Applies to quantized and unquantized tables alike. The generator announces 
 token as soon as it is known, so the row is read while the host finishes the step (Linux; on
 Windows the row is read when the next forward pass asks for it). Also settable per load via
 `config.infer_params.embed_stream_from_disk` or `--embed_disk` in `model_init`-based scripts.
+
+### `EXL3_DISK_CACHE_BG_IO` (default: `1`)
+
+Run the `DiskPageCache` background write-behind thread at low priority so cache flushes yield the
+disk and OS page cache to foreground reads (e.g. disk-streamed n-gram/embedding tables and cache
+restores) instead of stalling decode or prefill. On Windows, sets `THREAD_MODE_BACKGROUND_BEGIN`
+on the writer thread (background I/O, CPU and memory priority). On Linux, lowers only the writer
+thread's CPU nice (`19`) and I/O priority (`IOPRIO_CLASS_IDLE`, falling back to lowest
+best-effort), and paces large page/state writes with 4 MiB `sync_file_range` writeback windows
+plus `posix_fadvise(POSIX_FADV_DONTNEED)` so buffered writeback does not burst NVMe queues or
+evict hot read pages from the OS page cache. Set to `0` to keep normal priority and unpaced
+buffered writes.
 
 ### `EXL3_AUTOSPLIT_WORSTCASE` (default: `1`)
 
@@ -1052,6 +1167,14 @@ Default for `Config.infer_params.vision_pinned`: store the vision component's li
 weights (fp16 or EXL3 trellis) in pinned host memory instead of VRAM, computing straight from
 a zero-copy device alias. Trades vision-tower speed for VRAM. Set before loading the vision
 component.
+
+### `EXL3_DFLASH2_HOST_CB` (default: `1`)
+
+Store the DFlash2 candidate selector's predecessor and successor codebooks (`[vocab, rank]`
+fp16/bf16, typically ~200–250 MiB) in pinned host RAM and serve `dflash2_selector_walk` via
+a zero-copy device alias (`pinned_cuda_view`), falling back to VRAM if pinning or mapping
+fails. The walk reads only ~60 KB per 7-token draft round (~6–15 µs at `bsz = 1`). Set to
+`0` to keep the codebooks in VRAM.
 
 ## Multi-GPU
 
@@ -1101,6 +1224,22 @@ supports F16C (universal on AVX2-era hardware, probed at runtime): exactly-round
 two ranks, fp16-level rounding beyond, at the same PCIe traffic as the bf16 wire. fp32 payloads
 always use the bf16 wire (fp16 lacks the range for residual-stream outliers). Set to `1` to
 force the bf16 wire for fp16 payloads too, e.g. for A/B comparison.
+
+### `EXL3_TP_DIRECT_AR` (default: `1`)
+
+Bypass the CPU reduce helper process for decode-size all-reduces in the native TP backend on small
+world sizes (2 GPUs up to 128 KB wire, 3 GPUs up to 16 KB, 4 GPUs up to 8 KB). Each GPU writes its
+16-byte-vectorized wire slice into a dedicated 8-slot pinned host ring, polls peer stage flags
+directly, and sums contributing ranks in canonical ascending rank order in fp32 (bit-exact across
+ranks). Larger payloads and larger world sizes fall back to the CPU helper path. Set to `0` to
+force the CPU helper path everywhere.
+
+### `EXL3_TP_FUSED_AR_NORM` (default: `1`)
+
+Fuse direct GPU-SHM decode all-reduces in `TransformerBlock` with the following residual add and
+`RMSNorm` (`x += reduced; y = rms_norm(x)`) into a single kernel, eliminating the intermediate
+residual-add and norm launches on standard pre-norm blocks. Requires `EXL3_TP_DIRECT_AR=1`. Set
+to `0` to run direct all-reduce and `RMSNorm` as separate launches.
 
 ### `EXL3_TP_NCCL_FP32` (default: `0`)
 
@@ -1159,6 +1298,13 @@ from the first device operation until the process exits, including while it is i
 `exllamav3` therefore sets it to `0` when it is not already in the environment. Export
 `ROCPROFILER_REGISTER_ENABLED=1` for profiling runs: without registration `torch.profiler` records
 no device events. Ignored by CUDA builds.
+
+### `TRITON_DEFAULT_FP_FUSION` (set to `1` on import unless already set)
+
+Not an ExLlamaV3 variable: Triton 3.9 warns when this is unset and plans to flip its default to
+disabled in Triton 3.10 (disabling FP contraction / passing `--fmad=false`). Importing `exllamav3`
+sets it to `1` unless already set in the environment so FMA fusion stays enabled in Triton kernels
+and the deprecation warning is silenced. Export `TRITON_DEFAULT_FP_FUSION=0` to disable FP fusion.
 
 ### `EXL3_NGRAM_GATHER_PROF` (default: unset)
 
@@ -1239,7 +1385,16 @@ kernels are unaffected (compiled with asserts off).
 
 ### `EXL3_QT_OPTIMIZED`
 
+On ROCm gfx1201 and CUDA (sm_80+), leaving this variable unset enables the grouped kernels for
+256-weight integer tiles. Either override (`0` or `1`) bypasses them and selects one of the two
+original implementations.
+
 Forces the quantizer's dense trellis specializations (`quantize_tiles_optimized.cuh`) on (`1`) or
 off (`0`) regardless of the per-architecture dispatch (on for every K on sm_120; per K and codebook
 on Ada and Ampere where measured faster; the original kernels elsewhere). For experiments only: the
 choice also sizes the quantizer's scratch buffers.
+
+On ROCm gfx1201 the alternating half-integer quantizer uses a separate kernel by default.
+Setting this variable to either `0` or `1` selects the generic half-integer kernel. On CUDA
+(sm_80+), the shared-memory half-integer specialization is enabled by default and `0` selects
+the generic kernel.
