@@ -9,9 +9,10 @@ from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE
-from dataclasses import dataclass
-from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
+from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
+from dataclasses import dataclass, replace
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, capture_out_sensitivity_batched, MAX_BSZN
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -1157,7 +1158,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             tok_ext = token_sorted
             w_ext = weight_sorted
         else:
-            y_ext = torch.cat([y, torch.zeros((1, y.shape[1]), dtype = y.dtype, device = y.device)])
+            # exl3_moe_rows only reads valid [0, rows) indices (zeros padded rows itself)
+            y_ext = y if y.is_contiguous() else y.contiguous()
             tok_ext = torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype, device = y.device)])
             w_ext = torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half, device = y.device)])
         starts = [0]
@@ -1214,6 +1216,123 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self._lora_bank = None
         super().unload()
 
+
+    def _lora_clear_cache(self):
+        self._router_lora_cfg = None
+        self._lora_bank = None
+
+    def _build_router_lora_cfg(self):
+        rg = self.routing_gate
+        if rg is None or self.routing_cfg is None or not has_runtime_lora(rg):
+            return None
+        base = self.routing_cfg.gate_tensor
+        h, e = base.shape
+        eff = base.float().clone()
+        perm = getattr(self, "_split_perm", None)
+        perm_t = torch.tensor(perm, device = eff.device) if perm is not None else None
+        for lora, a in rg.lora_a_tensors.items():
+            b = rg.lora_b_tensors.get(lora)
+            if b is None:
+                continue
+            # A is [r, in], B is [r, out]; delta [h, e] matches gate_tensor [hidden, num_experts]
+            a_ = a[:, :h] if a.shape[1] >= h else F.pad(a, (0, h - a.shape[1]))
+            b_ = b[:, :e] if b.shape[1] >= e else F.pad(b, (0, e - b.shape[1]))
+            delta = a_.to(eff.device, torch.float32).T @ b_.to(eff.device, torch.float32)
+            if perm_t is not None:
+                delta = delta[:, perm_t]
+            eff += delta
+        return replace(
+            self.routing_cfg,
+            gate_tensor = eff.to(base.dtype).contiguous(),
+            gate_tensor_t = None,
+            gate_i8 = None,
+            gate_sb = None,
+            gate_tensor_f32 = None,
+        )
+
+    def _lora_refresh(self):
+        # Runtime LoRA routing for this layer, recomputed only when an adapter was attached or
+        # detached (lora_epoch)
+        self._lora_epoch = lora_epoch.value
+        self._experts_lora = has_runtime_lora(*self.gates, *self.ups, *self.downs)
+        # Stacked adapter for the batched decode path (None: no adapter, or one the bank doesn't take)
+        self._lora_bank = None
+        if self._experts_lora and _moe_lora_bank and self.num_local_experts == self.num_experts:
+            self._lora_bank = _ExpertLoRABank.build(self.gates if self.gated else [], self.ups, self.downs)
+            if self._lora_bank is not None and self.device is not None and torch.device(self.device).type == "cuda":
+                # The per-expert tensors the stacks replaced are free now but too small to be reused
+                # for the next layer's stacks; hand them back so loading doesn't hold both
+                torch.cuda.empty_cache()
+        self._shared_gate_lora = has_runtime_lora(self.shared_gate)
+        self._sh_fused_lora = bool(self.bc_sh_exp) and (
+            not lora_graphed(*self.shared_experts.gates, *self.shared_experts.ups,
+                             *self.shared_experts.downs) or
+            self._shared_gate_lora
+        )
+        self._router_lora_cfg = self._build_router_lora_cfg()
+        if (self._router_lora_cfg is not None or self._lora_bank is not None) and not self._lora_hook_registered:
+            lora_epoch.add_hook(self._lora_clear_cache)
+            self._lora_hook_registered = True
+
+    def _lora_bank_forward(self, y, params, order, es, token_sorted, weight_sorted, counts, num_ex, final_hidden_states):
+        """Routed experts with a runtime LoRA, every assignment of the layer at once. Same math as the
+        per-expert torch path (base projection, + adapter, activation, down, + adapter, weight, sum);
+        only the launch count differs: three base launches per picked expert and a fixed handful for
+        the adapter, the activation and the accumulation."""
+        bank = self._lora_bank
+        n = es.shape[0]
+        mask = None
+        if n > LORA_BANK_GATHER_ASN and self.num_experts <= 128:
+            mask = torch.zeros((n, self.num_experts, 1), dtype = torch.half, device = y.device)
+            mask.view(n, self.num_experts).scatter_(1, es.unsqueeze(1), 1.0)
+        xs = y.index_select(0, token_sorted)
+        in_f = self.ups[0].in_features
+        if xs.shape[1] < in_f:
+            xs = F.pad(xs, (0, in_f - xs.shape[1]))
+        if xs.dtype != torch.half:
+            xs = xs.half()
+        spans = []
+        ul, gl = [], []
+        s = 0
+        for e in range(num_ex):
+            c = counts[e]
+            if not c:
+                continue
+            xc = xs[s:s + c]
+            ul.append(self.ups[e].inner.forward(xc, params, None))
+            if self.gated:
+                gl.append(self.gates[e].inner.forward(xc, params, None))
+            spans.append((e, s, c))
+            s += c
+        if not spans:
+            return
+        u = torch.cat(ul) if len(ul) > 1 else ul[0]
+        bank.add("up", xs, es, mask, u)
+        if self.gated:
+            g = torch.cat(gl) if len(gl) > 1 else gl[0]
+            bank.add("gate", xs, es, mask, g)
+            a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+            self.activation_fn_call(g, u, a, self.act_limit)
+        else:
+            a = self.gateless_act(u)
+            if a.dtype != torch.half:
+                a = a.half()
+        d0 = self.downs[0]
+        if a.shape[1] < d0.in_features:
+            a = F.pad(a, (0, d0.in_features - a.shape[1]))
+        elif not a.is_contiguous():
+            a = a.contiguous()
+        dl = [self.downs[e].inner.forward(a[s:s + c], params, None) for e, s, c in spans]
+        d = torch.cat(dl) if len(dl) > 1 else dl[0]
+        if d0.trim_padded_out and d0.out_features != d0.out_features_unpadded:
+            d = d[:, :d0.out_features_unpadded].contiguous()
+        bank.add("down", a, es, mask, d)
+        d.mul_(weight_sorted.unsqueeze(1))
+        # Fixed-order sum: back to (token, pick) order, then each token's picks summed in pick order
+        # (an index_add_ over the repeated token rows would add in arrival order)
+        inv_order = torch.empty_like(order).scatter_(0, order, torch.arange(n, device = order.device))
+        k = n // final_hidden_states.shape[0]
+        final_hidden_states += d.index_select(0, inv_order).view(-1, k, d.shape[1]).sum(1)
 
     def _bszn_cap(self) -> int:
         # Rows the scratch of the fused decode kernels is sized for: one slot per (row, pick), at most 256
@@ -1686,15 +1805,41 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                             starts_d[:num_ex], fused_tbl[0, :num_ex], fused_tbl[1, :num_ex], weight_sorted)
                 # Batched reconstruct tier (into slots when deterministic, else accumulating)
                 batched = ()
-                if groups:
-                    batched = self._run_batch_recon(
-                        recon, y, fhs_ext, token_sorted, weight_sorted, expert_count_list, groups,
-                        scratch, tables)
-                # One fixed-order gather over every slot
-                if scratch is not None:
-                    ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
-                                        tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
-                    del scratch, tables, inv_order
+                if wave_mode:
+                    y_c = y if y.is_contiguous() else y.contiguous()
+                    starts_list = [0]
+                    for c in expert_count_list:
+                        starts_list.append(starts_list[-1] + c)
+                    layer_meta = recon.pack_groups_meta(groups, starts_list, expert_count_list)
+                    batched = set()
+                    off = 0
+                    for wi, (w_groups, w_slots) in enumerate(group_waves):
+                        slot = 0
+                        for grp, _, rows_g in w_groups:
+                            B = len(grp)
+                            recon.run_group(
+                                y_c, fhs_ext, token_sorted, weight_sorted,
+                                grp, [starts_list[e] for e in grp], [expert_count_list[e] for e in grp],
+                                out_slab = scratch[slot : slot + rows_g],
+                                meta_d = layer_meta[:, off : off + B])
+                            slot += rows_g
+                            off += B
+                            batched.update(grp)
+                        ext.exl3_moe_gather(
+                            final_hidden_states, scratch[:w_slots], flat_expert_local, inv_order,
+                            starts_d[:num_ex], wave_tbls[2 * wi, :num_ex], wave_tbls[2 * wi + 1, :num_ex],
+                            weight_sorted)
+                    del scratch, inv_order, starts_d, fused_tbl, wave_tbls, all_tbls, layer_meta
+                else:
+                    if groups:
+                        batched = self._run_batch_recon(
+                            recon, y, fhs_ext, token_sorted, weight_sorted, expert_count_list, groups,
+                            scratch, tables)
+                    # One fixed-order gather over every slot
+                    if scratch is not None:
+                        ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
+                                            tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
+                        del scratch, tables, inv_order
 
                 out_state = None
                 interm = None
