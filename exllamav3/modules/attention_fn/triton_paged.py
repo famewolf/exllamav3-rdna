@@ -823,24 +823,6 @@ _StagingSlice = namedtuple("_StagingSlice", "kc vc bt kv_offset resume force_spl
 # where the staged window feeds SDPA (sm_75) every prefill chunk stages (util/backend.py)
 from ...util.backend import qc_prefill_two_pass_min_q, sdpa_prefill as _sdpa_prefill, fa75_prefill as _fa75_prefill
 
-_id_bt_cache = {}
-_zeros_i32_cache = {}
-_dummy_f32_cache = {}
-def _get_identity_bt(device, n: int) -> torch.Tensor:
-    t = _id_bt_cache.get(device)
-    if t is None or t.numel() < n:
-        cap = max(n, 256)
-        t = _id_bt_cache[device] = torch.arange(cap, dtype = torch.int32, device = device)
-    return t[:n]
-
-
-def _get_dummy_f32(device) -> torch.Tensor:
-    t = _dummy_f32_cache.get(device)
-    if t is None:
-        t = _dummy_f32_cache[device] = torch.empty(1, dtype = torch.float32, device = device)
-    return t
-
-
 def _get_h32(device):
     if device not in _h32_cache:
         h = torch.ones(1, 1, dtype = torch.float32)
@@ -1211,6 +1193,14 @@ def _decode_split_body(
         n_start = split * split_len
         n_end = tl.minimum(n_start + split_len, total_k_len)
 
+    # Empty split: skip Q load, H32 rotation, rel_states load and partial_o write; combine skips
+    # splits whose partial_ml max is -inf.
+    if not FINAL and n_start >= n_end:
+        if split < num_splits:
+            ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
+            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_ROWS,), -float("inf"), tl.float32))
+            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_ROWS,), tl.float32))
+        return
 
     row_idx = h_block * BLOCK_ROWS + rows
     row_q = row_idx % q_len
@@ -1229,15 +1219,14 @@ def _decode_split_body(
     q_abs = q_abs_0 + row_q
     qk_scale_log2e = scale * 1.4426950408889634
 
-
-    # Empty split: skip Q load, H32 rotation, rel_states load and partial_o write; combine skips
-    # splits whose partial_ml max is -inf.
-    if not FINAL and n_start >= n_end:
-        if split < num_splits:
-            ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
-            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_ROWS,), -float("inf"), tl.float32))
-            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_ROWS,), tl.float32))
-        return
+    if D_REL > 0:
+        offs_rel = tl.arange(0, D_REL_PAD)
+        rel_mask = offs_rel < D_REL
+        r_base = ((batch * q_len + row_q) * n_q_heads + q_head) * D_REL
+        r_tile = tl.load(rel + r_base[:, None] + offs_rel[None, :],
+                         mask=valid_row[:, None] & rel_mask[None, :], other=0.0)
+        # Pre-scale by log2(e) once so r_tile @ bank lands directly in log2 softmax units
+        r_tile = (r_tile.to(tl.float32) * 1.4426950408889634).to(tl.float16)
 
     m = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
     l = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
@@ -2199,35 +2188,6 @@ def _paged_attn_prefill_kernel(
         acc = tl.zeros((BLOCK_M, HD_PAD), tl.float32)
     offs_n_base = tl.arange(0, BLOCK_N)
     block_table_b = block_table + batch * num_pages_per_seq
-
-    # Bounds: rows of this block attend to kv [n_lo, n_hi); tiles strictly below the smallest
-    # causal boundary in the block (and inside the window for every row) need no masking. With
-    # num_splits > 1 the range is further divided across programs and reduced in a second pass
-    # (grid-quantization fix: SM counts rarely divide the program count, and at 1 block/SM a
-    # partial trailing wave of full-length programs costs up to a third of the runtime)
-    q_abs_min = total_k_len - q_len + pid_m * BLOCK_M
-    if CAUSAL:
-        n_hi = tl.minimum(q_abs_min + BLOCK_M, total_k_len)
-    elif HAS_WINDOW_RIGHT:
-        n_hi = tl.minimum(q_abs_min + BLOCK_M + WINDOW_RIGHT, total_k_len)
-    else:
-        n_hi = total_k_len
-    if NEW_KV == 0:
-        # Sliced staging: a call covers one block-table slice, and the caller's table width
-        # already covers ceil((cache_seqlens[b] + kv_append_len) / page_size) so a single
-        # unsliced call is unaffected
-        n_hi = tl.minimum(n_hi, num_pages_per_seq * page_size)
-    n_lo = 0
-    if HAS_WINDOW_LEFT:
-        n_lo = tl.maximum(0, q_abs_min - WINDOW_LEFT)
-        n_lo = (n_lo // BLOCK_N) * BLOCK_N
-    if IS_SPLIT:
-        span = tl.cdiv(tl.cdiv(n_hi - n_lo, num_splits), BLOCK_N) * BLOCK_N
-        s_lo = n_lo + split * span
-        s_hi = tl.minimum(s_lo + span, n_hi)
-    else:
-        s_lo = n_lo
-        s_hi = n_hi
 
     if NEW_KV > 0:
         # Base pointers for the direct-kv source: absolute kv index n >= past addresses row
@@ -3360,8 +3320,7 @@ def paged_attn_triton_prefill(
                     part_o = torch.empty(programs * splits * block_m * hd_pad, dtype = torch.float32, device = q.device)
                     part_ml = torch.empty(programs * splits * block_m * 2, dtype = torch.float32, device = q.device)
                 else:
-                    part_o = q   # probe only: footprint, no allocation
-                    part_ml = q
+                    part_o = part_ml = _get_dummy_f32(q.device)
             partial_o = part_o
             partial_ml = part_ml
         else:
