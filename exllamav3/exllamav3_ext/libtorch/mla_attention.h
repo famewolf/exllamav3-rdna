@@ -177,16 +177,6 @@ struct BC_MLAttention
         int dsa_splits = 0;
         int fewq_gy = 0;
 
-        // Regime 2 (staged external history): single-gather transient VRAM buffers shared
-        // across layers via Python's tensor cache
-        at::Tensor stage_ckv;
-        at::Tensor stage_scales;
-        at::Tensor stage_kpe;
-        at::Tensor stage_bt;
-        at::Tensor stage_indices;
-        std::shared_ptr<TritonKernel> k_stage_ext;
-        int stage_kp = 0;
-
         std::unique_ptr<Graph> graph;
     };
     std::vector<Slot> slots;
@@ -317,20 +307,6 @@ struct BC_MLAttention
         std::shared_ptr<TritonKernel> k_pool_expand = nullptr
     );
 
-    void configure_slot_staged
-    (
-        int bsz,
-        int q_len,
-        int regime,
-        at::Tensor stage_ckv,
-        c10::optional<at::Tensor> stage_scales,
-        c10::optional<at::Tensor> stage_kpe,
-        at::Tensor stage_bt,
-        at::Tensor stage_indices,
-        std::shared_ptr<TritonKernel> k_stage_ext,
-        int stage_kp
-    );
-
     void run
     (
         int bsz,
@@ -345,8 +321,7 @@ struct BC_MLAttention
         int regime,
         int64_t t_total,
         const c10::optional<at::Tensor>& ext_indices,
-        int ext_k_len,
-        int ext_shared_hw = 0
+        int ext_k_len
     );
 
     void run_gr
@@ -365,7 +340,6 @@ struct BC_MLAttention
         int64_t t_total,
         const c10::optional<at::Tensor>& ext_indices,
         int ext_k_len,
-        int ext_shared_hw,
         Graph* graph
     );
 

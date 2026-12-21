@@ -29,7 +29,7 @@ void exl3_moe_coop_empty_kernel(const MoeCoopParams p)
     exl3_moe_coop_ns::write_empty_row_chunk(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
-static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide, bool a_global)
+static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide)
 {
     const BitsK bk = bits_from_K(K_);
     const int K = bk.bits;
@@ -38,21 +38,21 @@ static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide, bool
         TORCH_CHECK(cb == 2, "exl3_moe_coop: half-integer bitrates require the mul1 codebook");
         switch (K)
         {
-            case 1: return exl3_moe_coop_kernel_a_h1(Hi, wide, a_global);
-            case 2: return exl3_moe_coop_kernel_a_h2(Hi, wide, a_global);
-            default: return exl3_moe_coop_kernel_a_h3(Hi, wide, a_global);
+            case 1: return exl3_moe_coop_kernel_a_h1(Hi, wide);
+            case 2: return exl3_moe_coop_kernel_a_h2(Hi, wide);
+            default: return exl3_moe_coop_kernel_a_h3(Hi, wide);
         }
     }
     switch (K)
     {
-        case 1: return exl3_moe_coop_kernel_a_k1(cb, Hi, wide, a_global);
-        case 2: return exl3_moe_coop_kernel_a_k2(cb, Hi, wide, a_global);
-        case 3: return exl3_moe_coop_kernel_a_k3(cb, Hi, wide, a_global);
-        case 4: return exl3_moe_coop_kernel_a_k4(cb, Hi, wide, a_global);
-        case 5: return exl3_moe_coop_kernel_a_k5(cb, Hi, wide, a_global);
-        case 6: return exl3_moe_coop_kernel_a_k6(cb, Hi, wide, a_global);
-        case 7: return exl3_moe_coop_kernel_a_k7(cb, Hi, wide, a_global);
-        default: return exl3_moe_coop_kernel_a_k8(cb, Hi, wide, a_global);
+        case 1: return exl3_moe_coop_kernel_a_k1(cb, Hi, wide);
+        case 2: return exl3_moe_coop_kernel_a_k2(cb, Hi, wide);
+        case 3: return exl3_moe_coop_kernel_a_k3(cb, Hi, wide);
+        case 4: return exl3_moe_coop_kernel_a_k4(cb, Hi, wide);
+        case 5: return exl3_moe_coop_kernel_a_k5(cb, Hi, wide);
+        case 6: return exl3_moe_coop_kernel_a_k6(cb, Hi, wide);
+        case 7: return exl3_moe_coop_kernel_a_k7(cb, Hi, wide);
+        default: return exl3_moe_coop_kernel_a_k8(cb, Hi, wide);
     }
 }
 
@@ -129,8 +129,7 @@ static bool moe_coop_pick_wide(int kslices, int slots, int device, bool force_na
     if (mode >= 0) return mode != 0;
     if (force_narrow) return false;
     if (DevCtx::instance().get_cc(device) < CC_BLACKWELL) return true;
-    const int sms = DevCtx::instance().get_num_sms(device);
-    return kslices >= 256 || (kslices >= 128 && slots >= 32) || wide_blocks >= 2 * sms;
+    return kslices >= 256 || (kslices >= 128 && slots >= 32);
 }
 
 // Dynamic shared memory above the 48 KB default needs an opt-in per kernel (once per process)
@@ -144,15 +143,13 @@ static void moe_coop_smem_optin(void* kernel, int smem)
     done[kernel] = smem;
 }
 
-void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int cb, int device, cudaStream_t stream,
-                          cudaEvent_t sh_ready_ev)
+void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int cb, int device, cudaStream_t stream)
 {
     MoeCoopParams p = p_in;
     { static int dbg = std::getenv("EXL3_MOE_COOP_DBG") ? atoi(std::getenv("EXL3_MOE_COOP_DBG")) : 0; p.dbg = dbg; }
     const int slots = p.bsz * p.topk;
     if (!slots)
     {
-        if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
         if (p.bsz && p.H_out)
         {
             exl3_moe_coop_empty_kernel<<<dim3(p.bsz, CEIL_DIVIDE(p.H_out, 128)), 32, 0, stream>>>(p);
@@ -269,7 +266,7 @@ MoeCoopParams exl3_moe_coop_prepare
     TORCH_CHECK(!(mcg && mul1), "exl3_moe_coop: specified both mcg and mul1");
     TORCH_CHECK(Kg >= 1 && Kg <= 8 && Ku >= 1 && Ku <= 8 && Kd >= 1 && Kd <= 8, "exl3_moe_coop: K out of range");
     TORCH_CHECK(!gated || Kg == Ku, "exl3_moe_coop: gate and up must share a bit width");
-    TORCH_CHECK(act >= 0 && act <= 5, "exl3_moe_coop: unknown activation");
+    TORCH_CHECK(act >= 0 && act <= 4, "exl3_moe_coop: unknown activation");
 
     MoeCoopParams p = {};
     p.Hi = Hi;
@@ -360,8 +357,7 @@ void exl3_moe_coop_run
 (
     MoeCoopParams p, float K_gu, float K_d, int cb,
     const at::Tensor& x, const at::Tensor& sel, const at::Tensor& rw,
-    const c10::optional<at::Tensor>& sh_out,
-    cudaEvent_t sh_ready_ev
+    const c10::optional<at::Tensor>& sh_out
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
@@ -389,7 +385,7 @@ void exl3_moe_coop_run
     }
     else
         p.sh_gate_w = nullptr;
-    exl3_moe_coop_launch(p, K_gu, K_d, cb, device, stream, sh_ready_ev);
+    exl3_moe_coop_launch(p, K_gu, K_d, cb, device, stream);
 }
 
 void exl3_moe_coop

@@ -37,8 +37,7 @@ py::class_<BC_GatedMLP, std::shared_ptr<BC_GatedMLP>>(m, "BC_GatedMLP").def
     py::arg("down"),
     py::arg("act_limit")
 )
-.def("run_bszN", &BC_GatedMLP::run_bszN,
-    py::arg("x"), py::arg("d"), py::arg("use_lora") = true);
+.def("run_bszN", &BC_GatedMLP::run_bszN);
 
 py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
 (
@@ -54,8 +53,7 @@ py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
         std::shared_ptr<BC_LinearEXL3>,
         float,
         int,
-        int,
-        bool
+        int
     >(),
     py::arg("xp"),
     py::arg("u"),
@@ -68,8 +66,6 @@ py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
     py::arg("down"),
     py::arg("act_limit"),
     py::arg("hidden_size"),
-    py::arg("out_size"),
-    py::arg("act_clamped_relu2") = false
+    py::arg("out_size")
 )
-.def("run_bsz1", &BC_MLP::run_bsz1,
-    py::arg("x"), py::arg("d"), py::arg("use_lora") = true);
+.def("run_bsz1", &BC_MLP::run_bsz1);
