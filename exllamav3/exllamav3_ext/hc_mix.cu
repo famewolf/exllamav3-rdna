@@ -1471,8 +1471,6 @@ void gr_finalize_decode_mma_kernel
 #endif
 }
 
-#endif // !defined(USE_ROCM)
-
 // Residual update for one sublayer site: x[h, d] <- post[h] * y[d] + sum_h' comb[h', h] *
 // x[h', d]. Without comb (GatedResidual): x[h, d] <- post[h] * y[d] + x[h, d]. Pure per-column
 // mix of the H stream rows, so it runs in place: each thread loads all H values of its columns
