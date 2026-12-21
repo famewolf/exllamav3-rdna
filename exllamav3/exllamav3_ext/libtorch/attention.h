@@ -42,7 +42,7 @@
 
 struct BC_Attention
 {
-    static constexpr int MAX_BSZ = 32;
+    static constexpr int MAX_BSZ = 8;
     static constexpr int MAX_QLEN = 16;
     static constexpr int MAX_REGIMES = 3;   // QSA: dense / sparse; kv_conv: the three conv modes
 
@@ -86,7 +86,6 @@ struct BC_Attention
     bool gate_softplus;
     std::shared_ptr<BC_LinearEXL3> g_proj;
     c10::optional<at::Tensor> g_weight;   // unquantized full gate: fp16 (hidden, qh*hd)
-    std::shared_ptr<BC_LinearFP16> g_proj_fp16;   // the fp16 gate's linear behind g_weight, for its runtime LoRA only
     c10::optional<at::Tensor> qg_ptrs_trellis;
     c10::optional<at::Tensor> qg_ptrs_suh;
     c10::optional<at::Tensor> qg_ptrs_svh;
@@ -111,7 +110,6 @@ struct BC_Attention
     int qkv_num_src = 0;
     int qkv_n_div = 0;           // slices of unequal width: a width dividing all of them
     bool qkv_has_rel = false;    // the relative-state projection rides in the bundle (target 4)
-    bool qkv_has_qsa = false;    // the QSA indexer qk projection rides in the bundle (target 5)
 
     // Head norms, fused into the RoPE kernel
     c10::optional<at::Tensor> q_norm;
@@ -148,19 +146,12 @@ struct BC_Attention
     at::Tensor xh;
     at::Tensor h32;
 
-    // QSA indexer (set_qsa) / NoPE DSA Lightning Indexer (set_dsa): paged raw and pooled key
-    // planes (flat views of CacheLayer_qsa side planes; aliased when compress_ratio == 1)
+    // QSA indexer (set_qsa): fused q/raw-key projection, per-head norm weights, the paged raw
+    // and pooled key planes (flat views of the CacheLayer_qsa side planes)
     bool qsa = false;
-    bool qsa_dsa = false;
     std::shared_ptr<BC_LinearEXL3> qsa_qk_proj;
     at::Tensor qsa_q_norm_w;
     at::Tensor qsa_k_norm_w;
-    at::Tensor dsa_q_in_norm_w;
-    c10::optional<at::Tensor> dsa_q_in_norm_b;
-    at::Tensor dsa_wq_w;
-    at::Tensor dsa_wk_w;
-    c10::optional<at::Tensor> dsa_k_norm_b;
-    at::Tensor dsa_weights_w;
     float qsa_norm_eps = 0.0f;
     int qsa_n_heads = 0;
     int qsa_head_dim = 0;
@@ -168,22 +159,6 @@ struct BC_Attention
     int qsa_cr = 0;              // compress ratio P (tokens per block)
     at::Tensor qsa_raw_plane;    // flat (pages * page_size, D_i) fp16
     at::Tensor qsa_pool_plane;   // flat (pages * page_size / P, D_i) fp16
-
-    // VRAM block cache of an offloaded QSA layer (set_hot): cache_k / cache_v (and scales) alias
-    // host memory; attention kernels read the VRAM hot pool (page_size = compress_ratio) through
-    // hot_vbt rebuilt each step by claim / fill / map (qsa_hot.py)
-    bool hot = false;
-    at::Tensor hot_k;
-    at::Tensor hot_v;
-    c10::optional<at::Tensor> hot_k_scales;
-    c10::optional<at::Tensor> hot_v_scales;
-    at::Tensor hot_slot_of;
-    at::Tensor hot_owner;
-    at::Tensor hot_stamp;
-    at::Tensor hot_claim;
-    at::Tensor hot_state;
-    at::Tensor hot_misses;
-    at::Tensor hot_vbt;
 
     // Head clips (set_head_clip)
     bool clip = false;
@@ -210,7 +185,7 @@ struct BC_Attention
     bool per_query = false;
     std::shared_ptr<BC_LinearEXL3> rel_proj;
     c10::optional<at::Tensor> rel_scale;        // (q heads, d_rel) fp32
-    at::Tensor rel_bank;                        // (d_rel, extent) fp16, reversed along extent for forward loads
+    at::Tensor rel_bank;                        // (d_rel, extent) fp32
     float rel_threshold = 0.0f;
     float rel_log_alpha = 0.0f;
     float rel_log_floor = 0.0f;
@@ -220,7 +195,7 @@ struct BC_Attention
     struct Slot
     {
         bool configured = false;
-        int runs[2] = {0, 0};     // [0] = LoRA off (or none attached), [1] = LoRA on
+        int runs = 0;
         int in_form = -1;     // inputs of the runs so far: 0 one, 1 separate, 2 separate and stacked
         int block_n = 0;
         int splits_cap = 0;   // grid height of the split kernel; the live split count is a
@@ -253,20 +228,11 @@ struct BC_Attention
         at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices
         at::Tensor qsa_arr;      // batched (bsz > 1): (2, MAX_BSZ) i32 per-job [q_pos0, T_pool]
         std::shared_ptr<TritonKernel> k_qsa_stage, k_qsa_raw_append, k_qsa_pool_update,
-            k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine,
-            k_dsa_q_norm, k_dsa_k_norm;
-        bool qsa_fused_prep = false;
-        int qsa_prep_gy = 0;
+            k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine;
         int qsa_fewq_gy = 0;
         int qsa_splits = 0;
         int qsa_split_len = 0;
         int qsa_programs = 0;
-
-        // Hot block cache stages (hot == true)
-        std::shared_ptr<TritonKernel> k_hot_claim, k_hot_fill, k_hot_map;
-        int hot_gx = 0;
-        int hot_gy = 0;
-        int hot_fill_programs = 0;
 
         // Inkling2-family statics (configure_slot_extras)
         at::Tensor kvc;          // (2, R, kvh * hd) K/V after their convolutions (k4 / v4 then view these)
@@ -275,21 +241,9 @@ struct BC_Attention
         at::Tensor rel;          // (R, qh, extent) relative bias table
         at::Tensor qsinks;       // (R, qh) fp32 sink logits
 
-        std::unique_ptr<Graph> graph[2];   // [0] base (no LoRA), [1] with LoRA (lazy)
+        std::unique_ptr<Graph> graph;
     };
     std::vector<Slot> slots;
-
-    bool any_lora() const
-    {
-        return (q_proj && q_proj->has_lora()) ||
-               (k_proj && k_proj->has_lora()) ||
-               (v_proj && v_proj->has_lora()) ||
-               (o_proj && o_proj->has_lora()) ||
-               (g_proj && g_proj->has_lora()) ||
-               (g_proj_fp16 && g_proj_fp16->has_lora()) ||
-               (rel_proj && rel_proj->has_lora()) ||
-               (qsa_qk_proj && qsa_qk_proj->has_lora());
-    }
 
     BC_Attention
     (
@@ -315,7 +269,6 @@ struct BC_Attention
         bool gate_softplus,
         std::shared_ptr<BC_LinearEXL3> g_proj,
         c10::optional<at::Tensor> g_weight,
-        std::shared_ptr<BC_LinearFP16> g_proj_fp16,
         c10::optional<at::Tensor> qg_ptrs_trellis,
         c10::optional<at::Tensor> qg_ptrs_suh,
         c10::optional<at::Tensor> qg_ptrs_svh,
@@ -366,37 +319,6 @@ struct BC_Attention
         int compress_ratio,
         at::Tensor raw_plane,
         at::Tensor pool_plane
-    );
-
-    void set_dsa
-    (
-        at::Tensor q_in_norm_w,
-        c10::optional<at::Tensor> q_in_norm_b,
-        at::Tensor wq_b_w,
-        at::Tensor wk_w,
-        at::Tensor k_norm_w,
-        c10::optional<at::Tensor> k_norm_b,
-        at::Tensor weights_w,
-        float norm_eps,
-        int n_heads,
-        int head_dim,
-        int topk,
-        at::Tensor pool_plane
-    );
-
-    void set_hot
-    (
-        at::Tensor hot_k,
-        at::Tensor hot_v,
-        c10::optional<at::Tensor> hot_k_scales,
-        c10::optional<at::Tensor> hot_v_scales,
-        at::Tensor slot_of,
-        at::Tensor owner,
-        at::Tensor stamp,
-        at::Tensor claim,
-        at::Tensor state,
-        at::Tensor misses,
-        at::Tensor vbt
     );
 
     void set_head_clip
@@ -521,8 +443,7 @@ struct BC_Attention
         const c10::optional<at::Tensor>& xv,
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
-        const c10::optional<at::Tensor>& clip_positions,
-        bool use_lora = true
+        const c10::optional<at::Tensor>& clip_positions
     );
 
     void run_gr
@@ -545,17 +466,6 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
-        bool active_lora,
-        Graph* graph
-    );
-
-    void hot_stages
-    (
-        Slot& s,
-        const at::Tensor& cache_seqlens,
-        const at::Tensor& block_table,
-        void* pool_idx,
-        cudaStream_t stream,
         Graph* graph
     );
 

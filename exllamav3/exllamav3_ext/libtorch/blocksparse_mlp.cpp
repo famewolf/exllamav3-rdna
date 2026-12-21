@@ -1,11 +1,6 @@
 #include <Python.h>
-#include <atomic>
-#include <cstdlib>
-#include <cstring>
-#include <mutex>
 #include "blocksparse_mlp.h"
 #include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"
@@ -14,7 +9,6 @@
 #include "../quant/hadamard.cuh"
 #include "../quant/reconstruct.cuh"
 #include "../quant/exl3_devctx.cuh"
-#include "../quant/util.cuh"
 #include "../activation.cuh"
 #include "../add.cuh"
 #include "../routing.cuh"
@@ -74,146 +68,11 @@ std::tuple<at::Tensor, at::Tensor> blocksparse_mlp_routing(
     }
 }
 
-// EXL3_MOE_SHARED_STREAM: unset (auto) runs the shared expert on a dedicated non-blocking aux
-// stream whenever the caller allows it (pure-GPU MoE on CUDA and ROCm, overlapping routing +
-// routed MoE before joining on main_stream right before routed Kernel B / shared-expert merge;
-// disabled by default for ROCm CPU-split decode where cross-stream events stall behind
-// hipStreamWaitValue64, issue #706). Set EXL3_MOE_SHARED_STREAM=0 to force single-stream or =1
-// to force aux-stream everywhere.
-static int moe_shared_stream_mode()
-{
-    static int mode = -2;
-    if (mode == -2)
-    {
-        const char* e = std::getenv("EXL3_MOE_SHARED_STREAM");
-        if (!e || !*e) mode = -1;
-        else mode = (*e == '0') ? 0 : 1;
-    }
-    return mode;
-}
-
-static bool moe_shared_stream_use(bool allow_aux_stream)
-{
-    const int mode = moe_shared_stream_mode();
-    return mode == 1 || (mode == -1 && allow_aux_stream);
-}
-
-struct MoeSharedStreamCtx
-{
-    std::atomic<bool> ready{false};
-    std::mutex mu;
-    cudaStream_t raw = nullptr;
-    cudaEvent_t ev_fork = nullptr;
-    cudaEvent_t ev_join = nullptr;
-};
-
-static MoeSharedStreamCtx& moe_shared_stream_ctx(int device)
-{
-    static MoeSharedStreamCtx ctxs[MAX_DEVICES];
-    TORCH_CHECK(device >= 0 && device < MAX_DEVICES, "moe_shared_stream_ctx: device out of range");
-    MoeSharedStreamCtx& c = ctxs[device];
-    if (!c.ready.load(std::memory_order_acquire))
-    {
-        std::lock_guard<std::mutex> lock(c.mu);
-        if (!c.ready.load(std::memory_order_relaxed))
-        {
-            c10::cuda::CUDAGuard g(device);
-            AT_CUDA_CHECK(cudaStreamCreateWithFlags(&c.raw, cudaStreamNonBlocking));
-            AT_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_fork, cudaEventDisableTiming));
-            AT_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_join, cudaEventDisableTiming));
-            c.ready.store(true, std::memory_order_release);
-        }
-    }
-    return c;
-}
-
-cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
-(
-    const at::Tensor& y,
-    int num_tokens,
-    c10::optional<at::Tensor>& sh_o,
-    bool allow_aux_stream,
-    bool use_lora
-)
-{
-    const bool se_lora = use_lora && shared_experts_lora();
-#if defined(USE_ROCM)
-    // On RDNA, BC_GatedMLP::run_bszN runs the fast fdot2 GEMV graph; keep sh_coop only when
-    // rdna_moe is unavailable or there is no shared_experts BC_GatedMLP.
-    const bool run_sh_coop = sh_coop && !rdna_moe && !se_lora && (num_tokens == 1 || !shared_experts);
-#else
-    const bool run_sh_coop = sh_coop && !se_lora && (num_tokens == 1 || !shared_experts);
-#endif
-    // A runtime LoRA on the shared experts takes the BC_GatedMLP graph below: the one-expert
-    // fused launch reads the pointer tables and cannot apply it
-    if (!run_sh_coop && !shared_experts)
-        return nullptr;
-
-    cudaEvent_t sh_ready_ev = nullptr;
-    c10::optional<c10::cuda::CUDAStreamGuard> aux_guard;
-
-    if (moe_shared_stream_use(allow_aux_stream) && out_d_sh)
-    {
-        int device = y.get_device();
-        cudaStream_t main_stream = at::cuda::getCurrentCUDAStream(device).stream();
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(main_stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
-        {
-            MoeSharedStreamCtx& ctx = moe_shared_stream_ctx(device);
-            AT_CUDA_CHECK(cudaEventRecord(ctx.ev_fork, main_stream));
-            AT_CUDA_CHECK(cudaStreamWaitEvent(ctx.raw, ctx.ev_fork, 0));
-            aux_guard.emplace(c10::cuda::getStreamFromExternal(ctx.raw, device));
-            sh_ready_ev = ctx.ev_join;
-        }
-    }
-
-    if (run_sh_coop)
-    {
-        // One-expert fused launch at single-token decode (exl3_moe_coop_fp32 at K >= 5 / dp4a at
-        // K <= 4); for num_tokens > 1, the CUDA-graphed BC_GatedMLP beats the generic cooperative
-        // shared-expert launch on K = 8 (and avoids the extra exl3_moe_coop_rot_kernel launch).
-        at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, num_tokens);
-        exl3_moe_coop_run(sh_coop_p, sh_K_gu, sh_K_d, sh_cb, y, sh_sel.slice(0, 0, num_tokens), sh_rw.slice(0, 0, num_tokens), c10::nullopt);
-        sh_o = out_d_sh_n;
-    }
-    else if (shared_experts)
-    {
-        // The BC_GatedMLP graph: three launches, but its gate/up/down handles emit the runtime
-        // LoRA nodes (and the graph re-records on an adapter change), which the one-expert fused
-        // launch above, reading the pointer tables, cannot
-        at::Tensor x_dense = y.unsqueeze(0);
-        at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, num_tokens);
-        shared_experts->run_bszN(x_dense, out_d_sh_n, use_lora);
-        sh_o = out_d_sh_n;
-    }
-
-    if (sh_ready_ev)
-    {
-        cudaStream_t aux_stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
-        AT_CUDA_CHECK(cudaEventRecord(sh_ready_ev, aux_stream));
-    }
-    return sh_ready_ev;
-}
-
-void BC_BlockSparseMLP::run_bszN_impl
-(
-    const at::Tensor& y,
-    at::Tensor& selected_experts,
-    at::Tensor& routing_weights,
-    const c10::optional<at::Tensor>& sh_o,
-    cudaEvent_t sh_ready_ev
-)
-{
-    exl3_moe_coop_run(coop_p, coop_K_gu, coop_K_d, coop_cb, y, selected_experts, routing_weights, sh_o, sh_ready_ev);
-}
-
 void BC_BlockSparseMLP::run_bszN
 (
     const at::Tensor& y,
     at::Tensor& selected_experts,
-    at::Tensor& routing_weights,
-    bool allow_aux_stream,
-    bool use_lora
+    at::Tensor& routing_weights
 )
 {
     // Two fused launches per layer cover every (token, expert) slot of the batch (see
@@ -227,8 +86,12 @@ void BC_BlockSparseMLP::run_bszN
 
     c10::cuda::CUDAGuard device_guard(y.device());
 
-    // Shared experts run on an aux stream (default when allowed, unless EXL3_MOE_SHARED_STREAM=0)
-    // so they overlap routed MoE execution before merging the result (through the sigmoid gate if any)
+#if defined(USE_ROCM)
+    if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights)) return;
+#endif
+
+    // Shared experts run through their own multi-row graph first (same stream); the kernel adds
+    // the result into the routed sum, through the sigmoid gate when there is one
     c10::optional<at::Tensor> sh_o;
     if (sh_coop && (num_tokens == 1 || !shared_experts))
     {
@@ -279,8 +142,7 @@ void BC_BlockSparseMLP::run_bszN_routed
     const at::Tensor& y,
     at::Tensor scores,
     at::Tensor& selected_experts,
-    at::Tensor& routing_weights,
-    bool use_lora
+    at::Tensor& routing_weights
 )
 {
     TORCH_CHECK(has_router, "run_bszN_routed: no router set");
@@ -298,16 +160,14 @@ void BC_BlockSparseMLP::run_bszN_routed
 }
 
 #if defined(USE_ROCM)
-// RDNA route of run_bszN: four launches through exl3_rocm_moe_decode into out_d2, then merge the
-// shared expert (which may already be running on the aux stream, joining on sh_ready_ev right
-// before the merge) into out_bszn. Returns false, having launched nothing, when outside bounds.
+// RDNA route of run_bszN: four launches through exl3_rocm_moe_decode into out_d2, then the shared expert (its
+// own multi-row graph, merged through the sigmoid gate when there is one, as the fused kernels do) and the copy
+// into out_bszn. Returns false, having launched nothing, when the call is outside the op's bounds
 bool BC_BlockSparseMLP::run_bszN_rdna
 (
     const at::Tensor& y,
     const at::Tensor& selected_experts,
-    const at::Tensor& routing_weights,
-    const c10::optional<at::Tensor>& sh_o,
-    cudaEvent_t sh_ready_ev
+    const at::Tensor& routing_weights
 )
 {
     const int bsz = (int) y.size(0);
@@ -346,17 +206,8 @@ bool BC_BlockSparseMLP::run_bszN_rdna
         at::Tensor sh = out_d_sh_n.view({bsz, -1}).slice(1, 0, H);
         if (shared_gate)
         {
-            if (sh.is_contiguous() && dst.is_contiguous() && shared_gate->weight.is_contiguous() &&
-                shared_gate->weight.scalar_type() == at::kHalf && shared_gate->weight.size(-1) == 1 &&
-                y.size(-1) == H)
-            {
-                add_sigmoid_gate_proj(sh, y, dst, shared_gate->weight);
-            }
-            else
-            {
-                at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
-                dst.addcmul_(g, sh);
-            }
+            at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
+            dst.addcmul_(g, sh);
         }
         else
             dst.add_(sh);
@@ -420,8 +271,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     bool _act_relu2,
     bool _sh_coop,
     bool _act_softcap,
-    float _act_limit2,
-    bool _act_clamped_relu2
+    float _act_limit2
 ) :
         yh2                 (std::move(_yh2)),
         yh                  (std::move(_yh)),
@@ -462,7 +312,6 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         act_silu_oai        (_act_silu_oai),
         act_relu2           (_act_relu2),
         act_softcap         (_act_softcap),
-        act_clamped_relu2   (_act_clamped_relu2),
         act_limit2          (_act_limit2),
         shared_experts      (_shared_experts),
         shared_gate         (_shared_gate),
@@ -481,7 +330,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     // Non-gated experts (NemotronH): python passes an empty gates vector (the gate pointer
     // tables are unused placeholders) and act_relu2; the gate GEMMs are skipped throughout
     gated = !gates.empty();
-    TORCH_CHECK(gated || act_relu2 || act_clamped_relu2, "BC_BlockSparseMLP: gateless experts require act_relu2 or act_clamped_relu2");
+    TORCH_CHECK(gated || act_relu2, "BC_BlockSparseMLP: gateless experts require act_relu2");
     // The fused decode kernels decode all three projections with one codebook instantiation
     TORCH_CHECK(gate_mcg == up_mcg && up_mcg == down_mcg && gate_mul1 == up_mul1 && up_mul1 == down_mul1,
                 "BC_BlockSparseMLP: gate/up/down must share a codebook");
@@ -506,7 +355,6 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     // Static part of the fused decode kernels' parameters, validated once
     {
         int act = act_softcap ? MOE_COOP_ACT_SOFTCAP :
-                  act_clamped_relu2 ? MOE_COOP_ACT_CLAMPED_RELU2 :
                   act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
                   act_gelu ? MOE_COOP_ACT_GELU :
                   act_relu2 ? MOE_COOP_ACT_RELU2 :
@@ -700,12 +548,7 @@ void BC_BlockSparseMLP::run_single_expert_gr
         );
 
         if (!gated)
-        {
-            if (act_clamped_relu2)
-                clamped_relu2_mul_gr(ui, ui, ai, act_limit, graph);
-            else
-                relu_mul_gr(ui, ui, ai, act_limit, graph);
-        }
+            relu_mul_gr(ui, ui, ai, act_limit, graph);
         else if (act_silu)
             silu_mul_gr(gi, ui, ai, act_limit, graph);
         else if (act_gelu)
@@ -789,43 +632,6 @@ void BC_BlockSparseMLP::run_single_expert
 }
 
 
-static bool single_expert_int8_eligible(int device)
-{
-    static int mode = -1;
-    if (mode < 0)
-    {
-        const char* e = std::getenv("EXL3_INT8_PREFILL");
-        mode = (e && *e) ? std::atoi(e) : 1;
-    }
-    if (mode != 1) return false;
-
-    static int dev_ok[MAX_DEVICES];
-    static bool dev_known[MAX_DEVICES];
-    if (device < 0 || device >= MAX_DEVICES) return false;
-    if (dev_known[device]) return dev_ok[device] != 0;
-    const auto* prop = at::cuda::getDeviceProperties(device);
-#if defined(USE_ROCM)
-    bool ok = (std::strncmp(prop->gcnArchName, "gfx11", 5) == 0) ||
-              (std::strncmp(prop->gcnArchName, "gfx12", 5) == 0);
-#else
-    bool ok = prop->major >= 8;
-#endif
-    dev_ok[device] = ok ? 1 : 0;
-    dev_known[device] = true;
-    return ok;
-}
-
-static float single_expert_int8_max_k()
-{
-    static float v = -1.0f;
-    if (v < 0.0f)
-    {
-        const char* e = std::getenv("EXL3_INT8_PREFILL_MAX_K");
-        v = (e && *e) ? (float) std::atof(e) : 5.0f;
-    }
-    return v;
-}
-
 void BC_BlockSparseMLP::run_single_expert_dq
 (
     const at::Tensor& y,
@@ -836,99 +642,12 @@ void BC_BlockSparseMLP::run_single_expert_dq
     at::Tensor& out
 )
 {
-    int64_t bsz = y.size(0);
-    int64_t Hi = y.size(1);
-    int64_t I = interm_a.size(1);
-    int64_t Ho = out.size(1);
-
-    at::Tensor interm1 = interm.slice(0, 0, bsz);
-    at::Tensor interm2 = interm.slice(0, bsz, bsz * 2);
-
-    // INT8 tensor-core / WMMA fast path for mul1 experts: zero extra scratch (reuses yh and
-    // dq_temp_up/down), eliminates both output had_r_128 passes and fuses gated act + down had_r_128.
-    const float max_k = single_expert_int8_max_k();
-    const bool int8_ok =
-        bsz > 0 &&
-        y.dtype() == at::kHalf &&
-        (Hi % 128 == 0) && (I % 128 == 0) && (Ho % 128 == 0) &&
-        up_mul1 && !up_mcg && up_K <= max_k &&
-        down_mul1 && !down_mcg && down_K <= max_k &&
-        (!gated || (gate_mul1 && !gate_mcg && gate_K <= max_k)) &&
-        yh.is_contiguous() && yh.dtype() == at::kHalf &&
-        dq_temp_up.is_contiguous() && dq_temp_down.is_contiguous() &&
-        interm1.stride(1) == 1 && interm2.stride(1) == 1 && out.stride(1) == 1 &&
-        single_expert_int8_eligible(y.get_device());
-
-    if (int8_ok)
-    {
-        at::Tensor y_c = y.is_contiguous() ? y : y.contiguous();
-        at::Tensor yh_bytes = yh.view(at::kChar).reshape({-1});
-        at::Tensor xq = yh_bytes.narrow(0, 0, bsz * Hi).view({bsz, Hi});
-        at::Tensor rs = yh_bytes.narrow(0, bsz * Hi, bsz * 4).view(at::kFloat).view({bsz});
-        at::Tensor wq_up = dq_temp_up.view(at::kChar).reshape({-1}).narrow(0, 0, I * Hi).view({I, Hi});
-
-        if (gated)
-        {
-            had_r_128_quant_int8(y_c, xq, rs, gates[expert_idx]->suh, 1.0f);
-            float ws_g = reconstruct_int8_slice(wq_up, gates[expert_idx]->trellis, gate_K, false, true, 0);
-            igemm_had_dequant(xq, wq_up, interm1, rs, gates[expert_idx]->svh, ws_g);
-        }
-
-        had_r_128_quant_int8(y_c, xq, rs, ups[expert_idx]->suh, 1.0f);
-        float ws_u = reconstruct_int8_slice(wq_up, ups[expert_idx]->trellis, up_K, false, true, 0);
-        igemm_had_dequant(xq, wq_up, interm2, rs, ups[expert_idx]->svh, ws_u);
-
-        // Down input buffer in yh (disjoint from interm1/interm2/interm_a); allocate only if I > ~4*Hi
-        at::Tensor xq_d, rs_d;
-        if (yh_bytes.numel() >= bsz * I + bsz * 4)
-        {
-            xq_d = yh_bytes.narrow(0, 0, bsz * I).view({bsz, I});
-            rs_d = yh_bytes.narrow(0, bsz * I, bsz * 4).view(at::kFloat).view({bsz});
-        }
-        else
-        {
-            xq_d = at::empty({bsz, I}, y.options().dtype(at::kChar));
-            rs_d = at::empty({bsz}, y.options().dtype(at::kFloat));
-        }
-
-        const int fused_act = gated ? (act_silu ? 0 : (act_gelu ? 1 : (act_relu2 ? 2 : -1))) : -1;
-        if (fused_act >= 0 && interm1.is_contiguous() && interm2.is_contiguous())
-        {
-            act_mul_had_r_128_quant_int8(
-                interm1, interm2, xq_d, rs_d, downs[expert_idx]->suh, fused_act, act_limit, 1.0f);
-        }
-        else
-        {
-            if (!gated)
-            {
-                if (act_clamped_relu2)
-                    clamped_relu2_mul(interm2, interm2, interm_a, act_limit);
-                else
-                    relu_mul(interm2, interm2, interm_a, act_limit);
-            }
-            else if (act_silu)
-                silu_mul(interm1, interm2, interm_a, act_limit);
-            else if (act_gelu)
-                gelu_mul(interm1, interm2, interm_a, act_limit);
-            else if (act_silu_oai)
-                silu_oai_mul(interm1, interm2, interm_a, act_limit);
-            else if (act_softcap)
-                softcap_swiglu_mul(interm1, interm2, interm_a, act_limit, act_limit2);
-            else if (act_relu2)
-                relu2_mul(interm1, interm2, interm_a, act_limit);
-
-            at::Tensor ia_c = interm_a.is_contiguous() ? interm_a : interm_a.contiguous();
-            had_r_128_quant_int8(ia_c, xq_d, rs_d, downs[expert_idx]->suh, 1.0f);
-        }
-
-        at::Tensor wq_down = dq_temp_down.view(at::kChar).reshape({-1}).narrow(0, 0, Ho * I).view({Ho, I});
-        float ws_d = reconstruct_int8_slice(wq_down, downs[expert_idx]->trellis, down_K, false, true, 0);
-        igemm_had_dequant(xq_d, wq_down, out, rs_d, downs[expert_idx]->svh, ws_d);
-        return;
-    }
+    int bsz = y.size(0);
 
     at::Tensor yh1 = yh.slice(0, 0, bsz);
     at::Tensor yh2 = yh.slice(0, bsz, bsz * 2);
+    at::Tensor interm1 = interm.slice(0, 0, bsz);
+    at::Tensor interm2 = interm.slice(0, bsz, bsz * 2);
 
     if (gated)
     {
@@ -952,12 +671,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
     }
 
     if (!gated)
-    {
-        if (act_clamped_relu2)
-            clamped_relu2_mul(interm2, interm2, interm_a, act_limit);
-        else
-            relu_mul(interm2, interm2, interm_a, act_limit);
-    }
+        relu_mul(interm2, interm2, interm_a, act_limit);
     else if (act_silu)
         silu_mul(interm1, interm2, interm_a, act_limit);
     else if (act_gelu)
@@ -973,101 +687,4 @@ void BC_BlockSparseMLP::run_single_expert_dq
     reconstruct(dq_temp_down, downs[expert_idx]->trellis, down_K, down_mcg, down_mul1);
     hgemm_recon(interm_a, dq_temp_down, out);
     had_r_128(out, out, c10::nullopt, downs[expert_idx]->svh, 1.0);
-}
-
-void moe_capture_experts
-(
-    const at::Tensor& x,
-    const std::vector<std::shared_ptr<BC_LinearFP16>>& ups,
-    const std::vector<std::shared_ptr<BC_LinearFP16>>& gates,
-    int act_id,
-    float act_limit,
-    float act_limit2,
-    bool interm_fp32,
-    const std::vector<c10::optional<at::Tensor>>& down_H,
-    const std::vector<c10::optional<at::Tensor>>& down_inf_nan,
-    at::Tensor down_bad_rows,
-    const c10::optional<at::Tensor>& tok_all,
-    const std::vector<int64_t>& r_counts,
-    const c10::optional<at::Tensor>& g_routed,
-    const c10::optional<at::Tensor>& u_routed
-)
-{
-    const size_t E = ups.size();
-    if (!E) return;
-    TORCH_CHECK(gates.size() == E && down_H.size() == E && down_inf_nan.size() == E,
-                "moe_capture_experts: mismatched expert list lengths");
-    TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x.dtype() == at::kHalf,
-                "moe_capture_experts: x must be 2D contiguous fp16");
-
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
-    const int64_t T = x.size(0);
-    const int64_t I = ups[0]->weight.size(1);
-    const bool has_sens = tok_all.has_value() && g_routed.has_value() && u_routed.has_value();
-    if (has_sens)
-        TORCH_CHECK(r_counts.size() == E, "moe_capture_experts: r_counts length mismatch");
-
-    py::gil_scoped_release release;
-    static std::mutex dev_mutexes[32];
-    std::lock_guard<std::mutex> dev_lock(dev_mutexes[x.device().index() & 31]);
-
-    auto interm_opts = x.options().dtype(interm_fp32 ? at::kFloat : at::kHalf);
-    at::Tensor u = at::empty({T, I}, interm_opts);
-    at::Tensor g = at::empty({T, I}, interm_opts);
-    at::Tensor a = interm_fp32 ? at::empty({T, I}, x.options()) : u;
-    at::Tensor gram;
-    for (size_t j = 0; j < E; ++j)
-    {
-        if (down_H[j].has_value())
-        {
-            gram = at::empty({I, I}, x.options().dtype(at::kFloat));
-            break;
-        }
-    }
-
-    int64_t r_off = 0;
-    for (size_t j = 0; j < E; ++j)
-    {
-        ups[j]->run(x, u);
-        gates[j]->run(x, g);
-
-        if (has_sens)
-        {
-            int64_t cnt = r_counts[j];
-            if (cnt > 0)
-            {
-                at::Tensor rt = tok_all->narrow(0, r_off, cnt);
-                at::Tensor gr_s = g_routed->narrow(0, r_off, cnt);
-                at::Tensor ur_s = u_routed->narrow(0, r_off, cnt);
-                at::index_select_out(gr_s, g, 0, rt);
-                at::index_select_out(ur_s, u, 0, rt);
-                r_off += cnt;
-            }
-        }
-
-        switch (act_id)
-        {
-            case 0: silu_mul(g, u, a, act_limit); break;
-            case 1: gelu_mul(g, u, a, act_limit); break;
-            case 2: relu2_mul(g, u, a, act_limit); break;
-            case 3: silu_oai_mul(g, u, a, act_limit); break;
-            case 4: softcap_swiglu_mul(g, u, a, act_limit, act_limit2); break;
-            case 6: clamped_relu2_mul(u, u, a, act_limit); break;
-            default: TORCH_CHECK(false, "moe_capture_experts: unsupported act_id");
-        }
-
-        if (down_inf_nan[j].has_value())
-        {
-            bool need_H = down_H[j].has_value();
-            count_inf_nan_rows(
-                a,
-                *down_inf_nan[j],
-                c10::nullopt,
-                need_H ? c10::optional<at::Tensor>(down_bad_rows.narrow(0, (int64_t) j, 1)) : c10::nullopt,
-                need_H
-            );
-            if (need_H)
-                syrk_packed_add(*down_H[j], a, gram);
-        }
-    }
 }

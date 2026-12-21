@@ -64,7 +64,6 @@ BC_Attention::BC_Attention
     bool _gate_softplus,
     std::shared_ptr<BC_LinearEXL3> _g_proj,
     c10::optional<at::Tensor> _g_weight,
-    std::shared_ptr<BC_LinearFP16> _g_proj_fp16,
     c10::optional<at::Tensor> _qg_ptrs_trellis,
     c10::optional<at::Tensor> _qg_ptrs_suh,
     c10::optional<at::Tensor> _qg_ptrs_svh,
@@ -125,7 +124,6 @@ BC_Attention::BC_Attention
     gate_softplus       (_gate_softplus),
     g_proj              (_g_proj),
     g_weight            (std::move(_g_weight)),
-    g_proj_fp16         (std::move(_g_proj_fp16)),
     qg_ptrs_trellis     (std::move(_qg_ptrs_trellis)),
     qg_ptrs_suh         (std::move(_qg_ptrs_suh)),
     qg_ptrs_svh         (std::move(_qg_ptrs_svh)),
@@ -194,7 +192,6 @@ BC_Attention::BC_Attention
                 map[j] = m[4][j];
                 map[slices + m[4][j]] = (m[0][j] == 1 || m[0][j] == 2) ? m[0][j] : 0;
                 qkv_has_rel = qkv_has_rel || m[0][j] == 4;
-                qkv_has_qsa = qkv_has_qsa || m[0][j] == 5;
                 div = std::gcd(div, m[2][j]);
                 w_max = MAX(w_max, m[2][j]);
             }
@@ -226,7 +223,6 @@ void BC_Attention::set_qsa
 {
     TORCH_CHECK(_qk_proj, "BC_Attention: QSA requires a quantized index_qk projection");
     qsa = true;
-    qsa_dsa = false;
     qsa_qk_proj = std::move(_qk_proj);
     qsa_q_norm_w = std::move(_q_norm_w);
     qsa_k_norm_w = std::move(_k_norm_w);
@@ -237,81 +233,6 @@ void BC_Attention::set_qsa
     qsa_cr = _compress_ratio;
     qsa_raw_plane = std::move(_raw_plane);
     qsa_pool_plane = std::move(_pool_plane);
-}
-
-void BC_Attention::set_dsa
-(
-    at::Tensor _q_in_norm_w,
-    c10::optional<at::Tensor> _q_in_norm_b,
-    at::Tensor _wq_b_w,
-    at::Tensor _wk_w,
-    at::Tensor _k_norm_w,
-    c10::optional<at::Tensor> _k_norm_b,
-    at::Tensor _weights_w,
-    float _norm_eps,
-    int _n_heads,
-    int _head_dim,
-    int _topk,
-    at::Tensor _pool_plane
-)
-{
-    TORCH_CHECK(_q_in_norm_w.is_contiguous() && _wq_b_w.is_contiguous() && _wk_w.is_contiguous() &&
-                _k_norm_w.is_contiguous() && _weights_w.is_contiguous() && _pool_plane.is_contiguous(),
-                "BC_Attention: DSA indexer tensors must be contiguous");
-    TORCH_CHECK(!_q_in_norm_b || _q_in_norm_b.value().is_contiguous(),
-                "BC_Attention: DSA q_in_norm_b must be contiguous");
-    TORCH_CHECK(!_k_norm_b || _k_norm_b.value().is_contiguous(),
-                "BC_Attention: DSA k_norm_b must be contiguous");
-    qsa = true;
-    qsa_dsa = true;
-    dsa_q_in_norm_w = std::move(_q_in_norm_w);
-    dsa_q_in_norm_b = std::move(_q_in_norm_b);
-    dsa_wq_w = std::move(_wq_b_w);
-    dsa_wk_w = std::move(_wk_w);
-    qsa_k_norm_w = std::move(_k_norm_w);
-    dsa_k_norm_b = std::move(_k_norm_b);
-    dsa_weights_w = std::move(_weights_w);
-    qsa_norm_eps = _norm_eps;
-    qsa_n_heads = _n_heads;
-    qsa_head_dim = _head_dim;
-    qsa_topk = _topk;
-    qsa_cr = 1;
-    qsa_raw_plane = _pool_plane;
-    qsa_pool_plane = std::move(_pool_plane);
-}
-
-void BC_Attention::set_hot
-(
-    at::Tensor _hot_k,
-    at::Tensor _hot_v,
-    c10::optional<at::Tensor> _hot_k_scales,
-    c10::optional<at::Tensor> _hot_v_scales,
-    at::Tensor _slot_of,
-    at::Tensor _owner,
-    at::Tensor _stamp,
-    at::Tensor _claim,
-    at::Tensor _state,
-    at::Tensor _misses,
-    at::Tensor _vbt
-)
-{
-    TORCH_CHECK(qsa, "BC_Attention: set_hot requires set_qsa first");
-    TORCH_CHECK(_hot_k_scales.has_value() == quant_cache && _hot_v_scales.has_value() == quant_cache,
-                "BC_Attention: hot scale planes iff quantized cache");
-    TORCH_CHECK(_vbt.dim() == 2 && _vbt.dtype() == at::kInt && _vbt.is_contiguous(),
-                "BC_Attention: vbt must be contiguous int32 (rows, stride)");
-    hot = true;
-    hot_k = std::move(_hot_k);
-    hot_v = std::move(_hot_v);
-    hot_k_scales = std::move(_hot_k_scales);
-    hot_v_scales = std::move(_hot_v_scales);
-    hot_slot_of = std::move(_slot_of);
-    hot_owner = std::move(_owner);
-    hot_stamp = std::move(_stamp);
-    hot_claim = std::move(_claim);
-    hot_state = std::move(_state);
-    hot_misses = std::move(_misses);
-    hot_vbt = std::move(_vbt);
 }
 
 void BC_Attention::set_head_clip
@@ -375,8 +296,6 @@ void BC_Attention::set_query_terms
 {
     TORCH_CHECK(_rel_proj && !_rel_proj->bias, "BC_Attention: the relative bias needs a quantized projection without bias");
     TORCH_CHECK(!sinks && !qsa, "BC_Attention: per-query terms with learned sinks or a QSA indexer");
-    TORCH_CHECK(_rel_bank.is_contiguous() && _rel_bank.dtype() == at::kHalf && _rel_bank.dim() == 2,
-                "BC_Attention: rel_bank must be contiguous fp16 (d_rel, extent)");
     per_query = true;
     rel_proj = std::move(_rel_proj);
     rel_scale = std::move(_rel_scale);
@@ -417,7 +336,7 @@ void BC_Attention::configure_slot
     c10::optional<at::Tensor> yp
 )
 {
-    TORCH_CHECK(regime == 0 || (qsa && regime == 1) || (kv_conv && regime < MAX_REGIMES) || (!kv_conv && regime == 2), "BC_Attention: bad regime for this module");
+    TORCH_CHECK(regime == 0 || (qsa && regime == 1) || (kv_conv && regime < MAX_REGIMES), "BC_Attention: bad regime for this module");
     Slot& s = slot(bsz, q_len, regime);
     int R = bsz * q_len;
 
@@ -434,12 +353,12 @@ void BC_Attention::configure_slot
     s.block_n = block_n;
     s.splits_cap = splits_cap;
 
-    if (hidden_size_padded != hidden_size || g_weight || qsa_dsa)
+    if (hidden_size_padded != hidden_size || g_weight)
     {
-        // Zero-padded staging for the projection input (also required for an fp16 gate or
-        // DSAIndexer: captured cublas nodes read a static input). The pad columns of xp are
-        // zeroed python-side at configure and never written after
-        TORCH_CHECK(xp, "BC_Attention: padded hidden size, fp16 gate, or DSAIndexer requires the xp static");
+        // Zero-padded staging for the projection input (also required for an fp16 gate: the
+        // captured cublas node reads a static input). The pad columns of xp are zeroed
+        // python-side at configure and never written after
+        TORCH_CHECK(xp, "BC_Attention: padded hidden size or fp16 gate requires the xp static");
         s.xp = xp.value();
         TORCH_CHECK(s.xp.is_contiguous(), "BC_Attention: statics must be contiguous");
         TORCH_CHECK(s.xp.size(0) >= R && s.xp.size(1) == hidden_size_padded, "BC_Attention: bad xp shape");
@@ -508,10 +427,8 @@ void BC_Attention::configure_slot
                 case 1: base = kv2.select(0, 0).data_ptr(); break;
                 case 2: base = kv2.select(0, 1).data_ptr(); break;
                 case 3: TORCH_CHECK(gate_mode == 2, "BC_Attention: gate slice without a full gate"); base = s.g2.data_ptr(); break;
-                // The relative states (target 4) and QSA index_qk_proj (target 5) are statics of
-                // configure_slot_extras / configure_slot_qsa, which patch these entries
+                // The relative states are a static of configure_slot_extras, which sets these entries
                 case 4: base = nullptr; break;
-                case 5: base = nullptr; break;
                 default: TORCH_CHECK(false, "BC_Attention: bad qkv slice target");
             }
             ptrs[j] = base ? (int64_t) ((half*) base + target[1][j]) : 0;
@@ -524,10 +441,8 @@ void BC_Attention::configure_slot
     s.programs = programs;
     s.upd_grid = dim3(bsz * q_len, num_kv_heads, 1);
 
-    s.graph[0] = std::make_unique<Graph>();
-    s.graph[1].reset();
-    s.runs[0] = 0;
-    s.runs[1] = 0;
+    s.graph = std::make_unique<Graph>();
+    s.runs = 0;
     s.in_form = -1;
     s.configured = true;
 }
@@ -559,54 +474,19 @@ void BC_Attention::configure_slot_qsa
     c10::optional<at::Tensor> dsa_arr
 )
 {
-    TORCH_CHECK(qsa, "BC_Attention: configure_slot_qsa without set_qsa/set_dsa");
+    TORCH_CHECK(qsa, "BC_Attention: configure_slot_qsa without set_qsa");
     Slot& s = slot(bsz, q_len, regime);
     TORCH_CHECK(s.configured, "BC_Attention: configure_slot before configure_slot_qsa");
-    if (qsa_dsa)
-    {
-        TORCH_CHECK(k_dsa_k_norm && k_raw_append && dsa_knorm.has_value(),
-                    "BC_Attention: DSA plane kernels/statics missing");
-        if (regime == 1)
-            TORCH_CHECK(k_dsa_q_norm && dsa_qin.has_value(),
-                        "BC_Attention: DSA sparse q_norm kernel/static missing");
-        s.qsa_q = std::move(q);
-        s.qsa_kraw = std::move(kraw);
-        s.dsa_knorm = dsa_knorm.value();
-        if (dsa_qin.has_value())
-            s.dsa_qin = dsa_qin.value();
-        s.k_qsa_raw_append = k_raw_append;
-        s.k_dsa_k_norm = k_dsa_k_norm;
-        s.k_dsa_q_norm = k_dsa_q_norm;
-        s.qsa_fused_prep = false;
-    }
-    else
-    {
-        TORCH_CHECK(k_stage && ((k_raw_append && k_pool_update) || (!k_raw_append && !k_pool_update)),
-                    "BC_Attention: QSA plane kernels missing");
+    TORCH_CHECK(k_stage && k_raw_append && k_pool_update, "BC_Attention: QSA plane kernels missing");
 
-        s.qsa_qk = std::move(qk);
-        s.qsa_q = std::move(q);
-        s.qsa_kraw = std::move(kraw);
-        s.qsa_q4 = s.qsa_q.view({bsz, q_len, qsa_n_heads, qsa_head_dim})
-            .narrow(3, 0, rotate_dims);
-        s.k_qsa_stage = k_stage;
-        s.k_qsa_raw_append = k_raw_append;
-        s.k_qsa_pool_update = k_pool_update;
-        s.qsa_fused_prep = (!k_raw_append && !k_pool_update);
-        s.qsa_prep_gy = (regime == 1 ? q_len * qsa_n_heads : 0) + q_len + (q_len / qsa_cr + 1);
-    }
-
-    if (qkv_has_qsa && s.qkv_c_ptrs.defined())
-    {
-        const at::Tensor& meta = qkv_meta.value();
-        auto target = meta.accessor<int, 2>();
-        at::Tensor ptrs = s.qkv_c_ptrs.cpu();
-        auto p = ptrs.accessor<int64_t, 1>();
-        for (int j = 0; j < (int) meta.size(1); ++j)
-            if (target[0][j] == 5)
-                p[j] = (int64_t) ((half*) s.qsa_qk.data_ptr() + target[1][j]);
-        s.qkv_c_ptrs = ptrs.to(s.q.device());
-    }
+    s.qsa_qk = std::move(qk);
+    s.qsa_q = std::move(q);
+    s.qsa_kraw = std::move(kraw);
+    s.qsa_q4 = s.qsa_q.view({bsz, q_len, qsa_n_heads, qsa_head_dim})
+        .narrow(3, 0, rotate_dims);
+    s.k_qsa_stage = k_stage;
+    s.k_qsa_raw_append = k_raw_append;
+    s.k_qsa_pool_update = k_pool_update;
 
     if (regime == 1)
     {
@@ -622,7 +502,7 @@ void BC_Attention::configure_slot_qsa
         s.qsa_wts = wts.value();
         s.qsa_scores = scores.value();
         s.qsa_pool_idx = pool_idx.value();
-        s.qsa_indices = indices ? indices.value() : s.qsa_pool_idx;
+        s.qsa_indices = indices.value();
         s.k_qsa_fewq = k_fewq;
         s.k_qsa_expand = k_expand;
         s.k_qsa_split = k_split;
@@ -631,107 +511,6 @@ void BC_Attention::configure_slot_qsa
         s.qsa_splits = qsa_splits;
         s.qsa_split_len = qsa_split_len;
         s.qsa_programs = qsa_programs;
-    }
-}
-
-void BC_Attention::configure_slot_hot
-(
-    int bsz,
-    int q_len,
-    int regime,
-    std::shared_ptr<TritonKernel> k_claim,
-    std::shared_ptr<TritonKernel> k_fill,
-    std::shared_ptr<TritonKernel> k_map,
-    int gx,
-    int gy,
-    int fill_programs
-)
-{
-    TORCH_CHECK(hot, "BC_Attention: configure_slot_hot without set_hot");
-    Slot& s = slot(bsz, q_len, regime);
-    TORCH_CHECK(s.configured, "BC_Attention: configure_slot before configure_slot_hot");
-    TORCH_CHECK(k_claim && k_fill && k_map && gx > 0 && gy > 0 && fill_programs > 0,
-                "BC_Attention: hot stages missing");
-    s.k_hot_claim = std::move(k_claim);
-    s.k_hot_fill = std::move(k_fill);
-    s.k_hot_map = std::move(k_map);
-    s.hot_gx = gx;
-    s.hot_gy = gy;
-    s.hot_fill_programs = fill_programs;
-}
-
-void BC_Attention::hot_stages
-(
-    Slot& s,
-    const at::Tensor& cache_seqlens,
-    const at::Tensor& block_table,
-    void* pool_idx,
-    cudaStream_t stream,
-    Graph* graph
-)
-{
-    TORCH_CHECK(s.k_hot_claim, "BC_Attention: slot has no hot stages");
-    void* state = hot_state.data_ptr();
-    {
-        std::vector<void*> args =
-        {
-            (void*) block_table.data_ptr(),
-            (void*) cache_seqlens.data_ptr(),
-            pool_idx,
-            (void*) hot_slot_of.data_ptr(),
-            (void*) hot_owner.data_ptr(),
-            (void*) hot_stamp.data_ptr(),
-            (void*) hot_claim.data_ptr(),
-            state,
-            (void*) hot_misses.data_ptr(),
-            (void*) (intptr_t) (int) block_table.size(1),
-        };
-        s.k_hot_claim->launch(s.hot_gx, s.hot_gy, 1, args, stream);
-        if (graph)
-        {
-            graph->record_param(s.k_hot_claim->handle(), GP_attn_block_table, 0);
-            graph->record_param(s.k_hot_claim->handle(), GP_attn_seqlens, 1);
-            graph->record_param(s.k_hot_claim->handle(), GP_attn_num_pages, 9, 4);
-            graph->record_param(s.k_hot_claim->handle(), GP_end, 0);
-        }
-    }
-    {
-        void* dead = state;
-        std::vector<void*> args =
-        {
-            (void*) cache_k.data_ptr(), (void*) hot_k.data_ptr(),
-            (void*) cache_v.data_ptr(), (void*) hot_v.data_ptr(),
-            quant_cache ? (void*) cache_k_scales.value().data_ptr() : dead,
-            quant_cache ? (void*) hot_k_scales.value().data_ptr() : dead,
-            quant_cache ? (void*) cache_v_scales.value().data_ptr() : dead,
-            quant_cache ? (void*) hot_v_scales.value().data_ptr() : dead,
-            (void*) hot_slot_of.data_ptr(),
-            (void*) hot_owner.data_ptr(),
-            (void*) hot_stamp.data_ptr(),
-            state,
-            (void*) hot_misses.data_ptr(),
-        };
-        s.k_hot_fill->launch(s.hot_fill_programs, 1, 1, args, stream);
-    }
-    {
-        std::vector<void*> args =
-        {
-            (void*) block_table.data_ptr(),
-            (void*) cache_seqlens.data_ptr(),
-            pool_idx,
-            (void*) hot_slot_of.data_ptr(),
-            state,
-            (void*) hot_vbt.data_ptr(),
-            (void*) (intptr_t) (int) block_table.size(1),
-        };
-        s.k_hot_map->launch(s.hot_gx, s.hot_gy, 1, args, stream);
-        if (graph)
-        {
-            graph->record_param(s.k_hot_map->handle(), GP_attn_block_table, 0);
-            graph->record_param(s.k_hot_map->handle(), GP_attn_seqlens, 1);
-            graph->record_param(s.k_hot_map->handle(), GP_attn_num_pages, 6, 4);
-            graph->record_param(s.k_hot_map->handle(), GP_end, 0);
-        }
     }
 }
 
@@ -771,12 +550,13 @@ void BC_Attention::configure_slot_extras
     }
     if (per_query)
     {
-        TORCH_CHECK(rel_st && qsinks, "BC_Attention: per-query terms need the rel_st and qsinks statics");
+        TORCH_CHECK(rel_st && rel && qsinks, "BC_Attention: per-query terms need the rel_st, rel and qsinks statics");
         s.rel_st = rel_st.value();
-        s.rel = rel ? rel.value() : at::Tensor();
+        s.rel = rel.value();
         s.qsinks = qsinks.value();
-        const int64_t d_rel = rel_bank.size(0);
+        const int64_t d_rel = rel_bank.size(0), extent = rel_bank.size(1);
         TORCH_CHECK(s.rel_st.is_contiguous() && s.rel_st.dtype() == at::kHalf && s.rel_st.numel() == R * num_q_heads * d_rel &&
+                    s.rel.is_contiguous() && s.rel.dtype() == at::kHalf && s.rel.numel() == R * num_q_heads * extent &&
                     s.qsinks.is_contiguous() && s.qsinks.dtype() == at::kFloat && s.qsinks.numel() == R * num_q_heads,
                     "BC_Attention: bad per-query static shapes");
     }
@@ -826,7 +606,6 @@ void BC_Attention::run_gr
     const c10::optional<at::Tensor>& conv_state,
     const c10::optional<at::Tensor>& conv_slots,
     const c10::optional<at::Tensor>& clip_positions,
-    bool active_lora,
     Graph* graph
 )
 {
@@ -848,9 +627,9 @@ void BC_Attention::run_gr
     // works at the padded width (the projections' actual K). An fp16 gate also stages: the
     // gate gemm is a captured cublas node with no patchable sites, so its input must be static
     const int hs = hidden_size_padded;
-    TORCH_CHECK(!split_in || (hs == hidden_size && !g_weight && !qsa_dsa && k_proj && v_proj),
+    TORCH_CHECK(!split_in || (hs == hidden_size && !g_weight && k_proj && v_proj),
                 "BC_Attention: separate inputs need unpadded, unstaged inputs and separate k/v projections");
-    if (hs != hidden_size || g_weight || qsa_dsa)
+    if (hs != hidden_size || g_weight)
     {
         at::Tensor xp2 = s.xp.narrow(0, 0, R);
         copy2d_gr(x2, xp2, graph);
@@ -874,20 +653,7 @@ void BC_Attention::run_gr
                       1, qkv_size_n, s.qkv_c_ptrs, qkv_n_stride, stacked_in ? qkv_had_src_in : qkv_had_src, qkv_num_src,
                       qkv_n_div);
         if (gate_mode == 2 && g_weight)
-        {
             hgemm_gr(x2, g_weight.value(), s.g2, graph);
-            if (active_lora && g_proj_fp16) g_proj_fp16->lora_gr(x2, s.g2, graph);
-        }
-        // Runtime LoRA deltas on the bundle's q (and quantized gate) output; k/v below
-        if (active_lora)
-        {
-            if (gate_mode == 3)
-                q_proj->lora_gr(x2, s.qg2, graph);
-            else
-                q_proj->lora_gr(x2, s.q2, graph);
-            if (gate_mode == 2 && g_proj)
-                g_proj->lora_gr(x2, s.g2, graph);
-        }
         if (gate_mode == 3)
             deinterleave_qg_gr(s.qg2, s.q2, s.g2, head_dim, graph);
     }
@@ -896,7 +662,6 @@ void BC_Attention::run_gr
         exl3_gemm_gr(x2, q_proj->trellis, s.qg2, q_proj->suh, xh_q, q_proj->svh, -1, q_proj->mcg, q_proj->mul1, 0, graph);
         if (q_proj->bias)
             add_gr(s.qg2, q_proj->bias.value(), s.qg2, graph);
-        if (active_lora) q_proj->lora_gr(x2, s.qg2, graph);
         deinterleave_qg_gr(s.qg2, s.q2, s.g2, head_dim, graph);
     }
     else if (use_qg_mgemm)
@@ -905,34 +670,24 @@ void BC_Attention::run_gr
         at::Tensor xh_qg = xh_flat.narrow(0, 0, (int64_t) 2 * R * hs).view({2, R, hs});
         exl3_mgemm_gr(x3q, qg_ptrs_trellis.value(), s.qg2, qg_ptrs_suh.value(), xh_qg, qg_ptrs_svh.value(),
                       c10::nullopt, c10::nullopt, qg_K, -1, qg_mcg, qg_mul1, -1, -1, 0, graph);
-        if (active_lora)
-        {
-            q_proj->lora_gr(x2, s.q2, graph);
-            if (g_proj)
-                g_proj->lora_gr(x2, s.g2, graph);
-        }
     }
     else
     {
         exl3_gemm_gr(x2, q_proj->trellis, s.q2, q_proj->suh, xh_q, q_proj->svh, -1, q_proj->mcg, q_proj->mul1, 0, graph);
         if (q_proj->bias)
             add_gr(s.q2, q_proj->bias.value(), s.q2, graph);
-        if (active_lora) q_proj->lora_gr(x2, s.q2, graph);
         if (gate_mode == 1)
         {
             TORCH_CHECK(g_weight, "BC_Attention: headwise gate requires the fp16 gate weight");
             hgemm_gr(x2, g_weight.value(), s.g2, graph);
-            if (active_lora && g_proj_fp16) g_proj_fp16->lora_gr(x2, s.g2, graph);
         }
         else if (gate_mode == 2)
         {
             if (g_weight)
             {
                 // Unquantized gate: cublas gemm over the staged (static) input, output static,
-                // weight static -- nothing to patch at replay (the LoRA nodes patch their
-                // static operands)
+                // weight static -- nothing to patch at replay
                 hgemm_gr(x2, g_weight.value(), s.g2, graph);
-                if (active_lora && g_proj_fp16) g_proj_fp16->lora_gr(x2, s.g2, graph);
             }
             else
             {
@@ -940,7 +695,6 @@ void BC_Attention::run_gr
                 exl3_gemm_gr(x2, g_proj->trellis, s.g2, g_proj->suh, xh_q, g_proj->svh, -1, g_proj->mcg, g_proj->mul1, 0, graph);
                 if (g_proj->bias)
                     add_gr(s.g2, g_proj->bias.value(), s.g2, graph);
-                if (active_lora) g_proj->lora_gr(x2, s.g2, graph);
             }
         }
     }
@@ -948,15 +702,7 @@ void BC_Attention::run_gr
     at::Tensor kv2 = s.kv.view({2, R, num_kv_heads * head_dim});
     if (use_qkv)
     {
-        // K and V already written by the sliced bundle; only their runtime LoRA deltas remain
-        // (stacked_in uses separate key/value inputs x2k / x2v)
-        if (active_lora)
-        {
-            at::Tensor k2 = kv2.select(0, 0);
-            at::Tensor v2 = kv2.select(0, 1);
-            if (k_proj) k_proj->lora_gr(x2k, k2, graph);
-            if (v_proj) v_proj->lora_gr(x2v, v2, graph);
-        }
+        // K and V already written by the sliced bundle
     }
     else if (split_in)
     {
@@ -966,11 +712,9 @@ void BC_Attention::run_gr
         exl3_gemm_gr(x2k, k_proj->trellis, k2, k_proj->suh, xh_k, k_proj->svh, -1, k_proj->mcg, k_proj->mul1, 0, graph);
         if (k_proj->bias)
             add_gr(k2, k_proj->bias.value(), k2, graph);
-        if (active_lora) k_proj->lora_gr(x2k, k2, graph);
         exl3_gemm_gr(x2v, v_proj->trellis, v2, v_proj->suh, xh_k, v_proj->svh, -1, v_proj->mcg, v_proj->mul1, 0, graph);
         if (v_proj->bias)
             add_gr(v2, v_proj->bias.value(), v2, graph);
-        if (active_lora) v_proj->lora_gr(x2v, v2, graph);
     }
     else if (use_k_as_v)
     {
@@ -980,7 +724,6 @@ void BC_Attention::run_gr
         exl3_gemm_gr(x2, k_proj->trellis, k2, k_proj->suh, xh_k, k_proj->svh, -1, k_proj->mcg, k_proj->mul1, 0, graph);
         if (k_proj->bias)
             add_gr(k2, k_proj->bias.value(), k2, graph);
-        if (active_lora) k_proj->lora_gr(x2, k2, graph);
         at::Tensor v2 = kv2.select(0, 1);
         if (v_norm)
         {
@@ -1002,13 +745,6 @@ void BC_Attention::run_gr
         at::Tensor xh_kv = xh_flat.narrow(0, 0, (int64_t) 2 * R * hs).view({2, R, hs});
         exl3_mgemm_gr(x3, kv_ptrs_trellis.value(), kv2, kv_ptrs_suh.value(), xh_kv, kv_ptrs_svh.value(),
                       c10::nullopt, c10::nullopt, kv_K, -1, kv_mcg, kv_mul1, -1, -1, 0, graph);
-        if (active_lora)
-        {
-            at::Tensor k2 = kv2.select(0, 0);
-            at::Tensor v2 = kv2.select(0, 1);
-            if (k_proj) k_proj->lora_gr(x2, k2, graph);
-            if (v_proj) v_proj->lora_gr(x2, v2, graph);
-        }
     }
     else
     {
@@ -1018,11 +754,9 @@ void BC_Attention::run_gr
         exl3_gemm_gr(x2, k_proj->trellis, k2, k_proj->suh, xh_k, k_proj->svh, -1, k_proj->mcg, k_proj->mul1, 0, graph);
         if (k_proj->bias)
             add_gr(k2, k_proj->bias.value(), k2, graph);
-        if (active_lora) k_proj->lora_gr(x2, k2, graph);
         exl3_gemm_gr(x2, v_proj->trellis, v2, v_proj->suh, xh_k, v_proj->svh, -1, v_proj->mcg, v_proj->mul1, 0, graph);
         if (v_proj->bias)
             add_gr(v2, v_proj->bias.value(), v2, graph);
-        if (active_lora) v_proj->lora_gr(x2, v2, graph);
     }
 
     // Per-query logit terms, from the query's input: the relative states (clipped and projected through the
@@ -1032,7 +766,6 @@ void BC_Attention::run_gr
         at::Tensor rel2 = s.rel_st.view({R, -1});
         if (!(use_qkv && qkv_has_rel))
             exl3_gemm_gr(x2, rel_proj->trellis, rel2, rel_proj->suh, xh_q, rel_proj->svh, -1, rel_proj->mcg, rel_proj->mul1, 0, graph);
-        if (active_lora) rel_proj->lora_gr(x2, rel2, graph);
         at::Tensor qs2 = s.qsinks.view({R, num_q_heads});
         row_proj_gr(x2, sink_weight, sink_bias, qs2, graph);
     }
@@ -1116,7 +849,7 @@ void BC_Attention::run_gr
         const bool r_log = rel_log_alpha != 0.0f;
         TORCH_CHECK(!r_log || clip_positions, "BC_Attention: log position scales need the query positions");
         at::Tensor rel3 = s.rel_st.view({R, num_q_heads, -1});
-        head_clip_gr(rel3, rel_scale, r_log ? clip_positions : no_pos, c10::nullopt, rel3,
+        head_clip_gr(rel3, rel_scale, r_log ? clip_positions : no_pos, rel_bank, s.rel,
                      rel_threshold, rel_log_alpha, rel_log_floor, graph);
     }
 
@@ -1149,29 +882,30 @@ void BC_Attention::run_gr
         }
     }
 
-    // QSA/DSA indexer planes (both regimes, so the selection has complete history once it
-    // activates): DSAIndexer projects + LayerNorms k_idx directly into the paged plane;
-    // QSAIndexer runs fused q/raw-key projection then _qsa_prep_kernel or the legacy 3-kernel path
-    if (qsa && qsa_dsa)
+    // QSA indexer planes (both regimes, so the selection has complete history once it
+    // activates): fused q/raw-key projection, staging split + per-head q norm, raw-key plane
+    // append and the pooled keys touched by this append
+    if (qsa)
     {
-        hgemm_gr(x2, dsa_wk_w, s.qsa_kraw, graph);
+        exl3_gemm_gr(x2, qsa_qk_proj->trellis, s.qsa_qk, qsa_qk_proj->suh,
+                     xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs}),
+                     qsa_qk_proj->svh, -1, qsa_qk_proj->mcg, qsa_qk_proj->mul1, 0, graph);
         {
-            void* kb = dsa_k_norm_b ? dsa_k_norm_b.value().data_ptr() : qsa_k_norm_w.data_ptr();
             std::vector<void*> args =
             {
+                (void*) s.qsa_qk.data_ptr(),
+                (void*) qsa_q_norm_w.data_ptr(),
+                (void*) s.qsa_q.data_ptr(),
                 (void*) s.qsa_kraw.data_ptr(),
-                (void*) qsa_k_norm_w.data_ptr(),
-                kb,
-                (void*) s.dsa_knorm.data_ptr(),
                 (void*) (intptr_t) R,
             };
-            s.k_dsa_k_norm->launch(R, 1, 1, args, stream);
+            s.k_qsa_stage->launch(R, qsa_n_heads + 1, 1, args, stream);
         }
         {
             std::vector<void*> args =
             {
-                (void*) s.dsa_knorm.data_ptr(),
-                (void*) qsa_pool_plane.data_ptr(),
+                (void*) s.qsa_kraw.data_ptr(),
+                (void*) qsa_raw_plane.data_ptr(),
                 (void*) block_table.data_ptr(),
                 (void*) cache_seqlens.data_ptr(),
                 (void*) (intptr_t) (int) block_table.size(1),
@@ -1186,95 +920,26 @@ void BC_Attention::run_gr
                 graph->record_param(s.k_qsa_raw_append->handle(), GP_end, 0);
             }
         }
-    }
-    else if (qsa)
-    {
-        if (!(use_qkv && qkv_has_qsa))
         {
-            exl3_gemm_gr(x2, qsa_qk_proj->trellis, s.qsa_qk, qsa_qk_proj->suh,
-                         xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs}),
-                         qsa_qk_proj->svh, -1, qsa_qk_proj->mcg, qsa_qk_proj->mul1, 0, graph);
-        }
-        if (active_lora) qsa_qk_proj->lora_gr(x2, s.qsa_qk, graph);
-        if (s.qsa_fused_prep)
-        {
-            const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
             std::vector<void*> args =
             {
-                (void*) s.qsa_qk.data_ptr(),
-                (void*) qsa_q_norm_w.data_ptr(),
-                (void*) qsa_k_norm_w.data_ptr(),
-                (void*) s.qsa_q.data_ptr(),
                 (void*) qsa_raw_plane.data_ptr(),
                 (void*) qsa_pool_plane.data_ptr(),
-                (void*) ivf.data_ptr(),
+                (void*) qsa_k_norm_w.data_ptr(),
+                inv_freq ? (void*) inv_freq.value().data_ptr() : (void*) s.qsa_kraw.data_ptr(),
                 (void*) block_table.data_ptr(),
                 (void*) cache_seqlens.data_ptr(),
                 (void*) (intptr_t) (int) block_table.size(1),
+                (void*) (intptr_t) q_len,
             };
-            s.k_qsa_stage->launch(bsz, s.qsa_prep_gy, 1, args, stream);
+            // grid height = compiled MAXPOOLS = q_len / P + 1
+            s.k_qsa_pool_update->launch(bsz, q_len / qsa_cr + 1, 1, args, stream);
             if (graph)
             {
-                graph->record_param(s.k_qsa_stage->handle(), GP_rope_inv_freq, 6);
-                graph->record_param(s.k_qsa_stage->handle(), GP_attn_block_table, 7);
-                graph->record_param(s.k_qsa_stage->handle(), GP_attn_seqlens, 8);
-                graph->record_param(s.k_qsa_stage->handle(), GP_attn_num_pages, 9, 4);
-                graph->record_param(s.k_qsa_stage->handle(), GP_end, 0);
-            }
-        }
-        else
-        {
-            {
-                std::vector<void*> args =
-                {
-                    (void*) s.qsa_qk.data_ptr(),
-                    (void*) qsa_q_norm_w.data_ptr(),
-                    (void*) s.qsa_q.data_ptr(),
-                    (void*) s.qsa_kraw.data_ptr(),
-                    (void*) (intptr_t) R,
-                };
-                s.k_qsa_stage->launch(R, qsa_n_heads + 1, 1, args, stream);
-            }
-            {
-                std::vector<void*> args =
-                {
-                    (void*) s.qsa_kraw.data_ptr(),
-                    (void*) qsa_raw_plane.data_ptr(),
-                    (void*) block_table.data_ptr(),
-                    (void*) cache_seqlens.data_ptr(),
-                    (void*) (intptr_t) (int) block_table.size(1),
-                    (void*) (intptr_t) q_len,
-                };
-                s.k_qsa_raw_append->launch(R, 1, 1, args, stream);
-                if (graph)
-                {
-                    graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_block_table, 2);
-                    graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_seqlens, 3);
-                    graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_num_pages, 4, 4);
-                    graph->record_param(s.k_qsa_raw_append->handle(), GP_end, 0);
-                }
-            }
-            {
-                std::vector<void*> args =
-                {
-                    (void*) qsa_raw_plane.data_ptr(),
-                    (void*) qsa_pool_plane.data_ptr(),
-                    (void*) qsa_k_norm_w.data_ptr(),
-                    inv_freq ? (void*) inv_freq.value().data_ptr() : (void*) s.qsa_kraw.data_ptr(),
-                    (void*) block_table.data_ptr(),
-                    (void*) cache_seqlens.data_ptr(),
-                    (void*) (intptr_t) (int) block_table.size(1),
-                    (void*) (intptr_t) q_len,
-                };
-                // grid height = compiled MAXPOOLS = q_len / P + 1
-                s.k_qsa_pool_update->launch(bsz, q_len / qsa_cr + 1, 1, args, stream);
-                if (graph)
-                {
-                    graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_block_table, 4);
-                    graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_seqlens, 5);
-                    graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_num_pages, 6, 4);
-                    graph->record_param(s.k_qsa_pool_update->handle(), GP_end, 0);
-                }
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_block_table, 4);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_seqlens, 5);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_num_pages, 6, 4);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_end, 0);
             }
         }
     }
@@ -1370,17 +1035,15 @@ void BC_Attention::run_gr
                 graph->record_param(s.k_qsa_expand->handle(), GP_end, 0);
             }
         }
-        if (hot)
-            hot_stages(s, cache_seqlens, block_table, (void*) s.qsa_pool_idx.data_ptr(), stream, graph);
         {
             // Single-job passes num_pages_per_seq 0 (all rows read block-table row 0); batched
             // passes the live block-table stride so row r selects job (r / SEQ)'s block-table row
             std::vector<void*> args =
             {
                 (void*) s.q.data_ptr(),
-                hot ? hot_k.data_ptr() : cache_k.data_ptr(),
-                hot ? hot_v.data_ptr() : cache_v.data_ptr(),
-                att_bt,
+                (void*) cache_k.data_ptr(),
+                (void*) cache_v.data_ptr(),
+                (void*) block_table.data_ptr(),
                 (void*) s.qsa_indices.data_ptr(),
                 (void*) s.partial_o.data_ptr(),
                 (void*) s.partial_ml.data_ptr(),
@@ -1389,12 +1052,12 @@ void BC_Attention::run_gr
                 (void*) (intptr_t) s.qsa_splits,
                 (void*) (intptr_t) s.qsa_split_len,
                 // Packed K/V pages: group scales + H32 (dead args for fp16 caches)
-                att_ks,
-                att_vs,
+                (void*) (quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr()),
+                (void*) (quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr()),
                 (void*) h32.data_ptr(),
             };
             s.k_qsa_split->launch(s.qsa_programs, s.qsa_splits, 1, args, stream);
-            if (graph && !hot)
+            if (graph)
             {
                 graph->record_param(s.k_qsa_split->handle(), GP_attn_block_table, 3);
                 if (multirow)
@@ -1412,9 +1075,6 @@ void BC_Attention::run_gr
                 (void*) (intptr_t) s.qsa_splits,
                 (void*) s.q.data_ptr(),  // sinks: dead arg, HAS_SINKS = false
             };
-            // Full output gate (gate_mode 2/3) is fused directly into k_qsa_combine
-            if (gate_mode == 2 || gate_mode == 3)
-                args.push_back((void*) s.g2.data_ptr());
             s.k_qsa_combine->launch(s.qsa_programs, s.k_qsa_combine->grid_y, 1, args, stream);
         }
     }
@@ -1422,21 +1082,18 @@ void BC_Attention::run_gr
     {
 
     // Flash-decoding split kernel + combine, with the split configuration derived from the
-    // current block-table bound per call. An offloaded layer faults the active blocks into the
-    // VRAM hot pool and reads them through hot_vbt (static stride), keeping the same split geometry
-    if (hot)
-        hot_stages(s, cache_seqlens, block_table, hot_state.data_ptr(), stream, graph);
-    void* scales_k = quant_cache ? (hot ? hot_k_scales.value().data_ptr() : cache_k_scales.value().data_ptr()) : s.q.data_ptr();
-    void* scales_v = quant_cache ? (hot ? hot_v_scales.value().data_ptr() : cache_v_scales.value().data_ptr()) : s.q.data_ptr();
+    // current block-table bound per call
+    void* scales_k = quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr();
+    void* scales_v = quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr();
     int num_splits, split_len;
     split_config((int) block_table.size(1), page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
     {
         std::vector<void*> args =
         {
             (void*) s.q.data_ptr(),
-            hot ? hot_k.data_ptr() : cache_k.data_ptr(),
-            hot ? hot_v.data_ptr() : cache_v.data_ptr(),
-            hot ? hot_vbt.data_ptr() : block_table.data_ptr(),
+            (void*) cache_k.data_ptr(),
+            (void*) cache_v.data_ptr(),
+            (void*) block_table.data_ptr(),
             (void*) cache_seqlens.data_ptr(),
             (void*) s.o.data_ptr(),
             (void*) s.partial_o.data_ptr(),
@@ -1445,27 +1102,22 @@ void BC_Attention::run_gr
             scales_v,
             (void*) h32.data_ptr(),
             (void*) (intptr_t) split_len,
-            (void*) (intptr_t) (hot ? (int) hot_vbt.size(1) : (int) block_table.size(1)),
+            (void*) (intptr_t) (int) block_table.size(1),
             (void*) (intptr_t) num_splits,
             (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
         };
-        // Per-query kernels take the clipped relative states and reversed fp16 bank
+        // Per-query kernels take the relative bias table as one more argument
         if (per_query)
-        {
-            args.push_back((void*) s.rel_st.data_ptr());
-            args.push_back((void*) rel_bank.data_ptr());
-        }
+            args.push_back((void*) s.rel.data_ptr());
         // Launched at the split cap so the captured grid never changes; splits at or above the
         // live count exit without storing
         s.k_split->launch(s.programs, s.splits_cap, 1, args, stream);
         if (graph)
         {
-            if (!hot)
-                graph->record_param(s.k_split->handle(), GP_attn_block_table, 3);
+            graph->record_param(s.k_split->handle(), GP_attn_block_table, 3);
             graph->record_param(s.k_split->handle(), GP_attn_seqlens, 4);
             graph->record_param(s.k_split->handle(), GP_attn_split_len, 11, 4);
-            if (!hot)
-                graph->record_param(s.k_split->handle(), GP_attn_num_pages, 12, 4);
+            graph->record_param(s.k_split->handle(), GP_attn_num_pages, 12, 4);
             graph->record_param(s.k_split->handle(), GP_attn_num_splits, 13, 4);
             graph->record_param(s.k_split->handle(), GP_end, 0);
         }
@@ -1482,9 +1134,9 @@ void BC_Attention::run_gr
             // compiled with HAS_SINKS), dead arg otherwise
             per_query ? (void*) s.qsinks.data_ptr() : sinks ? (void*) sinks.value().data_ptr() : (void*) s.q.data_ptr(),
         };
-        // Full output gate (gate_mode 2/3) and per-query combine take the gate logits directly
-        if (per_query || gate_mode == 2 || gate_mode == 3)
-            args.push_back((gate_mode == 2 || gate_mode == 3) ? (void*) s.g2.data_ptr() : (void*) s.q.data_ptr());
+        // The per-query combine takes the gate logits and applies a full gate itself (compiled so by bc_attn.py)
+        if (per_query)
+            args.push_back(gate_mode == 2 ? (void*) s.g2.data_ptr() : (void*) s.q.data_ptr());
         s.k_combine->launch(s.programs, s.k_combine->grid_y, 1, args, stream);
         if (graph)
         {
@@ -1495,7 +1147,7 @@ void BC_Attention::run_gr
 
     }   // regime == 0
 
-    // Output gate (full gates 2/3 are fused into k_combine / k_qsa_combine above)
+    // Output gate
     if (gate_mode == 1)
     {
         // Headwise: one gate value per head, broadcast across head_dim
@@ -1531,7 +1183,6 @@ void BC_Attention::run_gr
     exl3_gemm_gr(s.o2, o_proj->trellis, c2, o_proj->suh, xh_o, o_proj->svh, -1, o_proj->mcg, o_proj->mul1, 0, graph);
     if (o_proj->bias)
         add_gr(c2, o_proj->bias.value(), c2, graph);
-    if (active_lora) o_proj->lora_gr(s.o2, c2, graph);
     if (hs != hidden_size)
         copy2d_gr(c2, y2, graph);
 }
@@ -1554,8 +1205,7 @@ void BC_Attention::run
     const c10::optional<at::Tensor>& xv,
     const c10::optional<at::Tensor>& conv_state,
     const c10::optional<at::Tensor>& conv_slots,
-    const c10::optional<at::Tensor>& clip_positions,
-    bool use_lora
+    const c10::optional<at::Tensor>& clip_positions
 )
 {
     py::gil_scoped_release release;
@@ -1565,8 +1215,7 @@ void BC_Attention::run
     Slot& s = slot(bsz, q_len, regime);
     TORCH_CHECK(s.configured, "BC_Attention: slot not configured");
     TORCH_CHECK(x.is_contiguous() && y.is_contiguous(), "BC_Attention: x and y must be contiguous");
-    TORCH_CHECK(regime == 0 || qsa || kv_conv || regime == 2, "BC_Attention: regime without a QSA indexer or convolutions");
-    TORCH_CHECK(!hot || bsz <= hot_vbt.size(0), "BC_Attention: batch exceeds hot block table rows");
+    TORCH_CHECK(regime == 0 || qsa || kv_conv, "BC_Attention: regime without a QSA indexer or convolutions");
     TORCH_CHECK(xk.has_value() == xv.has_value() && (!xk || (xk.value().is_contiguous() && xv.value().is_contiguous())),
                 "BC_Attention: xk and xv come together, contiguous");
     // The captured graph holds the projections of one input form
@@ -1574,39 +1223,24 @@ void BC_Attention::run
     TORCH_CHECK(s.in_form < 0 || s.in_form == in_form, "BC_Attention: input form changed between runs of a slot");
     s.in_form = in_form;
 
-    // Separate graphs for LoRA-off (index 0) and LoRA-on (index 1, lazy) so toggling use_lora
-    // per forward pass (e.g. SoloSpec draft/verify) never invalidates or re-captures graphs
-    const bool active_lora = use_lora && any_lora();
-    const int gi = active_lora ? 1 : 0;
-    if (!s.graph[gi])
-    {
-        s.graph[gi] = std::make_unique<Graph>();
-        s.runs[gi] = 0;
-    }
-    Graph* g = s.graph[gi].get();
-
-    // A runtime LoRA attached or detached since capture changes graph[1]'s node list: drop and
-    // re-record it below (graph[0] has no LoRA nodes so stays warm across attach/detach)
-    if (active_lora && g->refresh()) s.runs[gi] = 0;
-
     // First run per slot executes eagerly (GEMM autotune, kernel warmup); the second run is
     // captured, then launched below like every later run, with only the I/O pointers patched.
     // A disabled graph runs the same C++ path eagerly every time
-    if (s.runs[gi] == 0 || g->disabled)
+    if (s.runs == 0 || s.graph->disabled)
     {
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, active_lora, nullptr);
-        s.runs[gi] = 1;
+               xk, xv, conv_state, conv_slots, clip_positions, nullptr);
+        s.runs = 1;
         return;
     }
 
-    if (!g->ready)
+    if (!s.graph->ready)
     {
-        GraphCapture capture(*g);
+        GraphCapture capture(*s.graph);
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, active_lora, g);
+               xk, xv, conv_state, conv_slots, clip_positions, s.graph.get());
         capture.finish();
-        s.runs[gi] = 2;
+        s.runs = 2;
     }
 
     int R = bsz * q_len;
@@ -1621,7 +1255,7 @@ void BC_Attention::run
     // Padded hidden dim or fp16 gate: x feeds the staging copy at the head of the graph and the
     // projections read the (static) buffer; otherwise the projections read x directly
     bool padded = hidden_size_padded != hidden_size;
-    bool staged = padded || g_weight.has_value() || qsa_dsa;
+    bool staged = padded || g_weight.has_value();
     void* xptr = staged ? s.xp.data_ptr() : (void*) x.data_ptr();
     if (staged)
         params.emplace_back(GP_copy2d_src, (void*) x.data_ptr());
@@ -1631,91 +1265,40 @@ void BC_Attention::run
     void* xkptr = split_in ? (void*) xk.value().data_ptr() : xptr;
     void* xvptr = split_in ? (void*) xv.value().data_ptr() : xptr;
 
-    // Runtime LoRA nodes follow each projection in run_gr; their sites are patched in the same
-    // order (static intermediates included, to keep the site walk aligned). Output pointers are
-    // only read when the corresponding projection carries an adapter (zero work on the non-LoRA path)
-    auto q_out_ptr = [&]() -> void* { return gate_mode == 3 ? s.qg2.data_ptr() : s.q2.data_ptr(); };
-    auto g_out_ptr = [&]() -> void* { return s.g2.data_ptr(); };
-    auto k_out_ptr = [&]() -> void* { return s.kv.data_ptr(); };
-    auto v_out_ptr = [&]() -> void* { return (void*) ((char*) s.kv.data_ptr() + s.kv.nbytes() / 2); };
-
     // Q / gate projections (an fp16 gate is a cublas node with no patchable sites)
     if (use_qkv)
-    {
         params.emplace_back(GP_mgemm_A, xptr);   // one sliced mgemm covers q, k, v (and a quantized gate)
-        if (active_lora)
-        {
-            if (gate_mode == 2 && g_weight && g_proj_fp16 && g_proj_fp16->has_lora())
-                g_proj_fp16->lora_args(params, xptr, g_out_ptr());
-            if (q_proj->has_lora())
-                q_proj->lora_args(params, xptr, q_out_ptr());
-            if (gate_mode == 2 && g_proj && g_proj->has_lora())
-                g_proj->lora_args(params, xptr, g_out_ptr());
-        }
-    }
     else if (use_qg_mgemm)
-    {
         params.emplace_back(GP_mgemm_A, xptr);
-        if (active_lora)
-        {
-            if (q_proj->has_lora())
-                q_proj->lora_args(params, xptr, q_out_ptr());
-            if (g_proj && g_proj->has_lora())
-                g_proj->lora_args(params, xptr, g_out_ptr());
-        }
-    }
     else
     {
         params.emplace_back(GP_gemm_A, xptr);
-        if (active_lora && q_proj->has_lora())
-            q_proj->lora_args(params, xptr, q_out_ptr());
         if (gate_mode == 2 && !g_weight)
-        {
             params.emplace_back(GP_gemm_A, xptr);
-            if (active_lora && g_proj->has_lora())
-                g_proj->lora_args(params, xptr, g_out_ptr());
-        }
-        else if (active_lora && (gate_mode == 1 || gate_mode == 2) && g_proj_fp16 && g_proj_fp16->has_lora())
-            g_proj_fp16->lora_args(params, xptr, g_out_ptr());
     }
 
     // K/V projections
     if (use_qkv)
     {
-        // written by the bundle above (stacked_in uses separate key/value inputs xkptr / xvptr)
-        if (active_lora)
-        {
-            if (k_proj && k_proj->has_lora()) k_proj->lora_args(params, xkptr, k_out_ptr());
-            if (v_proj && v_proj->has_lora()) v_proj->lora_args(params, xvptr, v_out_ptr());
-        }
+        // written by the bundle above
     }
     else if (split_in)
     {
         params.emplace_back(GP_gemm_A, xkptr);
-        if (active_lora && k_proj->has_lora()) k_proj->lora_args(params, xkptr, k_out_ptr());
         params.emplace_back(GP_gemm_A, xvptr);
-        if (active_lora && v_proj->has_lora()) v_proj->lora_args(params, xvptr, v_out_ptr());
     }
     else if (use_k_as_v)
     {
         params.emplace_back(GP_gemm_A, xptr);
-        if (active_lora && k_proj->has_lora()) k_proj->lora_args(params, xptr, k_out_ptr());
     }
     else if (use_mgemm)
     {
         params.emplace_back(GP_mgemm_A, xptr);
-        if (active_lora)
-        {
-            if (k_proj && k_proj->has_lora()) k_proj->lora_args(params, xptr, k_out_ptr());
-            if (v_proj && v_proj->has_lora()) v_proj->lora_args(params, xptr, v_out_ptr());
-        }
     }
     else
     {
         params.emplace_back(GP_gemm_A, xptr);
-        if (active_lora && k_proj->has_lora()) k_proj->lora_args(params, xptr, k_out_ptr());
         params.emplace_back(GP_gemm_A, xptr);
-        if (active_lora && v_proj->has_lora()) v_proj->lora_args(params, xptr, v_out_ptr());
     }
 
     // Per-query terms: relative-state projection and sink logits, both from the query input
@@ -1723,8 +1306,6 @@ void BC_Attention::run
     {
         if (!(use_qkv && qkv_has_rel))
             params.emplace_back(GP_gemm_A, xptr);
-        if (active_lora && rel_proj->has_lora())
-            rel_proj->lora_args(params, xptr, s.rel_st.data_ptr());
         params.emplace_back(GP_row_proj_x, xptr);
     }
 
@@ -1783,47 +1364,17 @@ void BC_Attention::run
         params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
     }
 
-    // QSA/DSA plane stages
-    if (qsa && qsa_dsa)
+    // QSA plane stages: qk projection, raw append, pool update
+    if (qsa)
     {
+        params.emplace_back(GP_gemm_A, xptr);
+        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+        params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
         params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
         params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
     }
-    else if (qsa)
-    {
-        if (!(use_qkv && qkv_has_qsa))
-            params.emplace_back(GP_gemm_A, xptr);
-        if (active_lora && qsa_qk_proj->has_lora())
-            qsa_qk_proj->lora_args(params, xptr, s.qsa_qk.data_ptr());
-        if (s.qsa_fused_prep)
-        {
-            const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
-            params.emplace_back(GP_rope_inv_freq, (void*) ivf.data_ptr());
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
-        }
-        else
-        {
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
-        }
-    }
-
-    auto push_hot = [&]()
-    {
-        for (int i = 0; i < 2; ++i)
-        {
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
-        }
-    };
 
     if (qsa && regime == 1)
     {
@@ -1876,14 +1427,10 @@ void BC_Attention::run
     {
         int num_splits, split_len;
         split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
-        if (hot)
-            push_hot();
-        else
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
         params.emplace_back(GP_attn_split_len, (void*) (uintptr_t) split_len);
-        if (!hot)
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);   // combine kernel
     }
@@ -1894,9 +1441,7 @@ void BC_Attention::run
         params.emplace_back(GP_add_x, yptr);
         params.emplace_back(GP_add_z, yptr);
     }
-    if (active_lora && o_proj->has_lora())
-        o_proj->lora_args(params, s.o2.data_ptr(), yptr);
     if (padded)
         params.emplace_back(GP_copy2d_dst, (void*) y.data_ptr());
-    g->launch(params, stream);
+    s.graph->launch(params, stream);
 }
