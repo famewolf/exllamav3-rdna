@@ -1055,3 +1055,9 @@ class HyperHead(Module):
         mixes = F.linear(flat, self.fn)
         pre = torch.sigmoid(mixes * self.scale + self.base) + self.hc_eps
         return (pre.unsqueeze(-1) * x).sum(dim = 2)
+
+
+class WideResidual(HyperConnection):
+    """Import shim: upstream WideResidual class absent in the parent HC implementation.
+    Used only by the nemochonk architecture; Muse/Qwen paths do not instantiate it."""
+    pass
