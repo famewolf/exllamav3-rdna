@@ -6,7 +6,6 @@ from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm
-from .linear import has_runtime_lora, lora_epoch
 from .layernorm import LayerNorm
 from ..model.model_tp_alloc import TPAllocation
 from .attention_fn.mla_triton import (
@@ -37,10 +36,6 @@ MAX_DECODE_QLEN = 16
 # of the page size (256)
 _score_tile = int(os.environ.get("EXL3_DSA_SCORE_TILE", 32768))
 assert _score_tile % 256 == 0 and _score_tile > 0
-
-# Prefill internal sub-chunk size (tokens across batch) for cached causal MLA / MLA-DSA,
-# bounding q / q_lat / o_lat / o scratch on large chunks with identical causal FLOPs; 0 disables
-_mla_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 
 
@@ -108,7 +103,6 @@ class MLAttention(Module):
         key_out_gate: str | None = None,
         key_sinks: str | None = None,
         window: int = 0,
-        window_ring: bool = False,
         qbits_key: str = "bits",
         select_hq_bits: int = 0,
         indexer_mode: str | None = None,
@@ -215,10 +209,6 @@ class MLAttention(Module):
         self.key_out_gate = key_out_gate
         self.sinks = None
         self.window = window
-        # Keep the window in a per-slot ring (recurrent state, see cache/mla.py) instead of a paged cache layer
-        self.window_ring = bool(window_ring)
-        assert not self.window_ring or (window > 0 and indexer_mode is None and cache_layer_idx is None), \
-            "MLAttention: a window ring takes a windowed layer with its own cache and no indexer"
         self.out_gate = None
 
         self.q_a_proj = None
@@ -233,18 +223,13 @@ class MLAttention(Module):
         self.idx_wk = None
         self.idx_k_norm = None
         self.idx_weights = None
-        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
-        self._lora_epoch = -1
-        self._lora_any = False
 
         # A layer of a drafter that shares its target's K/V reads and writes the target's cache layer at
         # this index (through the target's Cache, which the caller passes) and owns none
         self.cache_layer_idx = cache_layer_idx
 
         self.cache_layers = []
-        self.recurrent_layers = []
         self.tp_cache_lookup = {}
-        self.tp_recurrent_lookup = {}
         self.has_split_cache = False
         self.tp_reduce = False
         self.dispatch_cache = {}
@@ -354,11 +339,7 @@ class MLAttention(Module):
                 qmap = None, out_dtype = torch.half, pad_to = 1,
             ))
 
-        if self.window_ring:
-            self.caps.update({
-                "recurrent_cache": True
-            })
-        elif cache_layer_idx is None:
+        if cache_layer_idx is None:
             self.caps.update({
                 "kv_cache": True
             })
@@ -401,12 +382,6 @@ class MLAttention(Module):
         )
 
 
-    def make_layer_state(self, layer_type, kwargs: dict, max_batch_size: int, max_history: int, cache_id: int):
-        from ..cache.mla import MLARingLayerState
-        ring_layer_type, layer_kwargs = self.cache_layer_type(layer_type, kwargs)
-        return MLARingLayerState(self, max_batch_size, max_history, cache_id, ring_layer_type, layer_kwargs)
-
-
     @override
     def optimizer_targets(self):
         q = (self.q_a_proj.optimizer_targets() if self.q_a_proj else []) + \
@@ -424,8 +399,6 @@ class MLAttention(Module):
 
         for cl in self.cache_layers:
             cl.alloc(device)
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
 
         # A TP worker receives the k-pool parameters and the kv_b flats prebuilt from the parent
         # process (it has no tensor collection); only a loading module reads them itself
@@ -531,8 +504,6 @@ class MLAttention(Module):
         super().unload()
         for cl in self.cache_layers:
             cl.free()
-        for rl in self.recurrent_layers:
-            rl.free()
         self.rope = None
         self.table_scale = None
         self.w_uk_flat = None
@@ -545,15 +516,6 @@ class MLAttention(Module):
         self._scratch = {}
         self.dispatch_cache = {}
 
-
-    def _lora_refresh(self):
-        # Runtime LoRA on any projection the decode graph binds, recomputed on lora_epoch
-        self._lora_epoch = lora_epoch.value
-        self._lora_any = has_runtime_lora(
-            self.q_proj, self.q_a_proj, self.kv_a_proj_with_mqa, self.o_proj,
-            self.idx_wq_b, self.idx_wk, self.idx_weights,
-            self.head_gate, self.out_gate,
-        )
 
     @override
     def forward(
@@ -568,9 +530,6 @@ class MLAttention(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
             return to2(x, out_dtype, self.out_dtype)
-
-        if self._lora_epoch != lora_epoch.value:
-            self._lora_refresh()
 
         bsz, seqlen, _ = x.shape
         # The gates act per head, so they need every head on this device. Under TP the layer runs whole on one rank
@@ -885,6 +844,7 @@ class MLAttention(Module):
             slab = 256
             t_tile = max(epp, _score_tile // epp * epp)
             for b in range(bsz):
+                pools_b = (host_seqlens[b] + seqlen) // P
                 base_cols = 0
                 for r0 in range(0, seqlen, slab):
                     r1 = min(r0 + slab, seqlen)
@@ -1008,20 +968,15 @@ class MLAttention(Module):
 
 
     def _attend(self, x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
-                append, qc = None, host_seqlens = None, idx_layer = None,
-                pos_override = None, pre_dsa_indices = None, sub_chunked = False,
-                out_sel_sink = None, ring = None, stage_host: bool = False):
+                append, qc = None, host_seqlens = None, idx_layer = None):
         """Projections, absorption, attention and o_proj, shared by the cached and cache-less
         paths. `append` writes the new latent/rope rows into the supplied page tensors.
         `idx_layer` is the cache layer holding the paged indexer-key plane (full-indexer layers
-        on the cached path only). `ring` is a window-ring layer's plan for the chunk (decode_ring)."""
-        if pos_override is not None:
-            position, positions, position_ids, inv_freq = pos_override
-        else:
-            position = params.get("position", 0)
-            positions = get_for_device(params, "positions", self.device, None)
-            position_ids = get_for_device(params, "position_ids", self.device, None)
-            inv_freq = get_for_device(params, "inv_freq", self.device, None)
+        on the cached path only)."""
+        position = params.get("position", 0)
+        positions = get_for_device(params, "positions", self.device, None)
+        position_ids = get_for_device(params, "position_ids", self.device, None)
+        inv_freq = get_for_device(params, "inv_freq", self.device, None)
         if inv_freq is not None and self.table_scale is not None:
             # One rescaled table per forward for the layers of this base on this device
             key = ("inv_freq_scaled", self.device, self.rope_settings.rope_theta)
@@ -1055,9 +1010,7 @@ class MLAttention(Module):
             if host_seqlens is None:
                 host_seqlens = _host_seqlens(params, cache_seqlens)
 
-        # Head and output gate logits, from the block input (the graph path runs its own)
-        if self.head_gate is not None:
-            params["mla_head_gate"] = torch.sigmoid(self.head_gate.forward(x, params).float())
+        # Output gate logits, from the block input (the graph path runs its own)
         if self.out_gate is not None:
             params["mla_out_gate"] = self.out_gate.forward(x, params)
 
@@ -1099,24 +1052,11 @@ class MLAttention(Module):
             q_lat = mla_absorb(q.view(R, H, self.qk_head_dim), self.w_uk_flat, H, self.qk_nope_head_dim)
             q_pe_hm = q_pe.reshape(R, H, self.qk_rope_head_dim).permute(1, 0, 2).contiguous()
 
-        if ring is not None:
-            assert gathered and not use_mha
-            if self.qk_rope_head_dim == 0:
-                q_pe = torch.empty_like(q_pe)
-            del q, q_pe_hm
-            o_lat = self._attend_ring(ring, q_lat, q_pe, ckv, k_pe, bsz, seqlen, params)
-            del q_lat, q_pe
-            o = mla_unfold(o_lat, self.w_uv_flat, self.v_head_dim)
-            del o_lat
-            o = o.reshape(bsz, seqlen, H * self.v_head_dim)
-            return self._out(o, params)
-
         append(ckv, k_pe)
 
         # A selection the graph path already made for this step (it declined after the module
         # had updated the indexer planes) is taken as it is
         pre = params.pop("mla_selection", None)
-        params.pop("mla_shared_history", None)
         k_len = 0
         if pre is not None:
             indices, k_len = pre
@@ -1129,9 +1069,6 @@ class MLAttention(Module):
                 indices, k_len = self._selection(
                     x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
                     position, positions, position_ids, inv_freq, cache_seqlens,
-                    pre_dsa_indices = pre_dsa_indices,
-                    sub_chunked = sub_chunked,
-                    out_sel_sink = out_sel_sink,
                 )
         if sparse or gathered:
             # NoPE's zero-width slice is still a view of the entire projected query.
@@ -1144,7 +1081,6 @@ class MLAttention(Module):
             o_lat = self._attend_sparse(
                 q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, indices, qc,
                 pool_len = max(host_seqlens) + seqlen, k_len = k_len,
-                stage_host = stage_host,
             )
             del q_lat, q_pe
             o = mla_unfold(o_lat, self.w_uv_flat, self.v_head_dim)
@@ -1154,24 +1090,6 @@ class MLAttention(Module):
 
         if use_mha:
             return self._mha_form(q, q_pe, ckv_cache, kpe_cache, block_table, host_seqlens, bsz, seqlen, qc, params)
-
-        if stage_host and seqlen > 1:
-            # Dense absorbed sysmem path with multiple query rows: stage active pages once in VRAM
-            # so split/tiled attention kernels do not re-read pinned host memory over PCIe
-            if host_seqlens is None:
-                host_seqlens = _host_seqlens(params, cache_seqlens)
-            page_size = ckv_cache.shape[1]
-            max_pages = max(1, (max(host_seqlens) + seqlen + page_size - 1) // page_size)
-            bt_act = block_table[:, :max_pages]
-            uniq_p, inv = torch.unique(bt_act.reshape(-1), return_inverse = True)
-            uniq_p_l = uniq_p.clamp_min(0).long()
-            ckv_cache = ckv_cache.index_select(0, uniq_p_l)
-            if self.qk_rope_head_dim > 0:
-                kpe_cache = kpe_cache.index_select(0, uniq_p_l)
-            if qc is not None:
-                qc = (qc[0].index_select(0, uniq_p_l), qc[1])
-            block_table = torch.zeros_like(block_table)
-            block_table[:, :max_pages] = inv.view_as(bt_act)
 
         kernel = mla_attn_triton_decode if seqlen <= MAX_DECODE_QLEN else mla_attn_triton_prefill
         extra = {}
@@ -1236,8 +1154,7 @@ class MLAttention(Module):
 
 
     def _selection(self, x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
-                   position, positions, position_ids, inv_freq, cache_seqlens = None,
-                   pre_dsa_indices = None, sub_chunked = False, out_sel_sink = None) -> tuple:
+                   position, positions, position_ids, inv_freq, cache_seqlens = None) -> tuple:
         """The positions each query row attends over, for the gathered kernels: the indexer's picks in
         the sparse regime, otherwise the window or visible prefix of a layer that always gathers
         (_visible_indices). Returns ((bsz * seqlen, K_pad) int32, -1 for unused entries, columns in use
@@ -1252,17 +1169,7 @@ class MLAttention(Module):
         sel = self._select(
             x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
             position, positions, position_ids, inv_freq, cache_seqlens,
-            pre_dsa_indices = pre_dsa_indices,
-            sub_chunked = sub_chunked,
         )
-        if out_sel_sink is not None:
-            out_sel_sink.append(sel[0])
-        else:
-            self._export_selection(params, sel, bsz, seqlen)
-        return sel
-
-
-    def _export_selection(self, params, sel, bsz, seqlen):
         if self.layer_idx in params.get("export_mla_selection", ()):
             states = params.get("export_states")
             if states is None:
@@ -1276,15 +1183,11 @@ class MLAttention(Module):
 
 
     def _select(self, x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
-                position, positions, position_ids, inv_freq, cache_seqlens = None,
-                pre_dsa_indices = None, sub_chunked = False) -> tuple:
+                position, positions, position_ids, inv_freq, cache_seqlens = None) -> tuple:
         if not sparse:
-            return self._visible_indices(
-                bsz, seqlen, host_seqlens, x.device,
-                None if sub_chunked else params, cache_seqlens,
-            )
+            return self._visible_indices(bsz, seqlen, host_seqlens, x.device, params, cache_seqlens)
         if self.indexer_mode != "full":
-            indices = pre_dsa_indices if pre_dsa_indices is not None else params.get("dsa_topk_indices")
+            indices = params.get("dsa_topk_indices")
             assert indices is not None, \
                 "shared-indexer DSA layer found no top-k selection in params"
             return to_device(indices, x.device), 0
@@ -1307,8 +1210,7 @@ class MLAttention(Module):
                 idx_pool = idx_layer.get_idx() if idx_layer is not None else None,
                 block_table = block_table,
             )
-        if not sub_chunked:
-            params["dsa_topk_indices"] = indices
+        params["dsa_topk_indices"] = indices
         return indices, 0
 
 
@@ -1349,8 +1251,7 @@ class MLAttention(Module):
 
 
     def _attend_sparse(self, q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache,
-                       block_table, indices, qc, pool_len = 0, k_len = 0,
-                       stage_host: bool = False):
+                       block_table, indices, qc, pool_len = 0, k_len = 0):
         """Gathered attention over the top-k selected latent rows, returning the head-major latent
         output (H, R, D_c) for the caller's unfold (V3.2-on-MLA form of
         dsa_attn: no window, no sinks, V is the latent). The chunk's own rows are already in
@@ -1379,7 +1280,6 @@ class MLAttention(Module):
             qc = qc,   # packed latent pages read online (scales, bits), or staged for prefill
             pool_len = pool_len,   # entries the selection can reference (context, not pool)
             sinks = self.sinks,
-            stage_host = stage_host,
         )
         return o_lat
 
@@ -1392,16 +1292,12 @@ class MLAttention(Module):
         params: dict,
     ):
         cache = params.get("cache")
+        if self.has_split_cache:
+            cache = self.tp_cache_lookup[cache]
         block_table = get_for_device(params, "block_table", self.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
         assert params.get("non_causal_spans") is None, \
             "MLAttention does not support non-causal spans"
-
-        if self.window_ring:
-            return self.decode_ring(x, bsz, seqlen, params, cache_seqlens)
-
-        if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
 
         layer_idx = self.layer_idx if self.cache_layer_idx is None else self.cache_layer_idx
         layer = cache if not hasattr(cache, "layers") else \
@@ -1412,8 +1308,7 @@ class MLAttention(Module):
         # including per-step declines (missing shared selection)
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
-            params.get("causal", True) and params.get("inv_freq") is None and
-            not (self._lora_any and params.get("use_lora", True))
+            params.get("causal", True) and params.get("inv_freq") is None
         ):
             y = self.bc_mla_step(x, params, layer, block_table, cache_seqlens)
             if y is not None:
@@ -1436,115 +1331,6 @@ class MLAttention(Module):
         else:
             host_seqlens = None
 
-        # Subdivide long cached causal prefill chunks into bounded row blocks, advancing
-        # cache_seqlens / host_seqlens / positions across blocks so q / q_lat / o_lat / o scratch
-        # stays flat above the sub-chunk size with identical causal attention FLOPs and KV traffic.
-        sub = _mla_sub_chunk
-        if (
-            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
-            params.get("causal", True) and
-            self.indexer_mode != "external" and
-            "capture" not in params and "capture_sens" not in params
-        ):
-            position = params.get("position", 0)
-            positions = get_for_device(params, "positions", self.device, None)
-            position_ids = get_for_device(params, "position_ids", self.device, None)
-            inv_freq = get_for_device(params, "inv_freq", self.device, None)
-            idx_layer = layer if self.idx_plane_dim else None
-            sub_seq = max(1, sub // bsz)
-
-            full_sparse = self.indexer_mode is not None and max(host_seqlens) + seqlen > self.index_topk
-            full_gathered = (self.sinks is not None or self.window > 0) and not full_sparse
-            # Full-indexer DSA layers publish dsa_topk_indices for any subsequent shared-indexer layer
-            collect_dsa = self.indexer_mode == "full" and full_sparse
-            full_dsa_idx = None
-            shared_dsa_src = None
-            if self.indexer_mode == "shared" and full_sparse:
-                raw_shared = params.get("dsa_topk_indices")
-                assert raw_shared is not None, \
-                    "shared-indexer DSA layer found no top-k selection in params"
-                shared_dsa_src = raw_shared.view(bsz, seqlen, -1)
-
-            want_export = self.layer_idx in params.get("export_mla_selection", ()) and (full_sparse or full_gathered)
-            export_last = params.get("last_tokens_only") if want_export else None
-            export_keep0 = (seqlen - export_last) if (export_last and export_last < seqlen) else 0
-            export_buf = None
-
-            out = None
-            for t0 in range(0, seqlen, sub_seq):
-                t1 = min(t0 + sub_seq, seqlen)
-                dt = t1 - t0
-                x_sub = x[:, t0:t1]
-                if not x_sub.is_contiguous():
-                    x_sub = x_sub.contiguous()
-                cs_sub = cache_seqlens if t0 == 0 else (cache_seqlens + t0)
-                hs_sub = None if host_seqlens is None else (host_seqlens if t0 == 0 else [h + t0 for h in host_seqlens])
-                pos_sub = position + t0
-                poss_sub = None if positions is None else (positions if t0 == 0 else positions + t0)
-                pids_sub = None if position_ids is None else position_ids[:, t0:t1].contiguous()
-                pre_dsa_sub = None
-                if shared_dsa_src is not None:
-                    pre_dsa_sub = shared_dsa_src[:, t0:t1].reshape(bsz * dt, -1).contiguous()
-                need_sink = collect_dsa or (want_export and t1 > export_keep0)
-                sel_sink = [] if need_sink else None
-
-                o_sub = self._attend(
-                    x_sub, bsz, dt, params, ckv_cache, kpe_cache, block_table, cs_sub,
-                    append = lambda ckv, k_pe, _cs=cs_sub, _dt=dt:
-                        layer.update_kv_direct(_cs, block_table, ckv, k_pe, _dt),
-                    qc = qc,
-                    host_seqlens = hs_sub,
-                    idx_layer = idx_layer,
-                    pos_override = (pos_sub, poss_sub, pids_sub, inv_freq),
-                    pre_dsa_indices = pre_dsa_sub,
-                    sub_chunked = True,
-                    out_sel_sink = sel_sink,
-                    stage_host = bool(getattr(layer, "sysmem", False)),
-                )
-                if out is None:
-                    out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
-                out[:, t0:t1].copy_(o_sub)
-                del o_sub
-
-                if need_sink:
-                    if sel_sink:
-                        sel_t = sel_sink[0].view(bsz, dt, -1)
-                    else:
-                        # Sub-chunk ran dense while full chunk is sparse; synthesize exact visible prefix
-                        sel_t = self._visible_indices(bsz, dt, hs_sub, x.device, None, cs_sub)[0].view(bsz, dt, -1)
-                    if collect_dsa:
-                        if full_dsa_idx is None:
-                            k_pad = -(-self.index_topk // 32) * 32
-                            full_dsa_idx = torch.full((bsz, seqlen, k_pad), -1, dtype = torch.int32, device = x.device)
-                        w_copy = min(sel_t.shape[-1], full_dsa_idx.shape[-1])
-                        full_dsa_idx[:, t0:t1, :w_copy].copy_(sel_t[:, :, :w_copy])
-                    if want_export and t1 > export_keep0:
-                        k_col = sel_t.shape[-1]
-                        if export_buf is None:
-                            export_buf = torch.full(
-                                (bsz, seqlen - export_keep0, k_col), -1, dtype = torch.int32, device = sel_t.device
-                            )
-                        elif k_col > export_buf.shape[-1]:
-                            grown = torch.full(
-                                (bsz, seqlen - export_keep0, k_col), -1, dtype = torch.int32, device = sel_t.device
-                            )
-                            grown[:, :, :export_buf.shape[-1]].copy_(export_buf)
-                            export_buf = grown
-                        s0 = max(export_keep0 - t0, 0)
-                        d0 = max(t0 - export_keep0, 0)
-                        n_cp = dt - s0
-                        export_buf[:, d0 : d0 + n_cp, :k_col].copy_(sel_t[:, s0 : s0 + n_cp, :k_col])
-                    del sel_t
-
-            if full_dsa_idx is not None:
-                params["dsa_topk_indices"] = full_dsa_idx.view(bsz * seqlen, -1)
-            if export_buf is not None:
-                states = params.get("export_states")
-                if states is None:
-                    states = params["export_states"] = []
-                states.append(export_buf)
-            return out
-
         return self._attend(
             x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
             append = lambda ckv, k_pe:
@@ -1552,16 +1338,12 @@ class MLAttention(Module):
             qc = qc,
             host_seqlens = host_seqlens,
             idx_layer = layer if self.idx_plane_dim else None,
-            stage_host = bool(getattr(layer, "sysmem", False)),
         )
 
 
-    def bc_mla_step(self, x, params, layer, block_table, cache_seqlens, selection = None):
+    def bc_mla_step(self, x, params, layer, block_table, cache_seqlens):
         """Graph-captured decode block, or None when the module/cache-layer pair is not
-        supported (caller falls back to the dispatch path). `selection` overrides the module's
-        own (window rings)."""
-        if self._lora_any and params.get("use_lora", True):
-            return None
+        supported (caller falls back to the dispatch path)."""
         key = ("bcm", id(layer))
         bcm = self.dispatch_cache.get(key)
         if bcm is None:
@@ -1577,9 +1359,7 @@ class MLAttention(Module):
         positions = get_for_device(params, "positions", self.device, None)
         position_ids = get_for_device(params, "position_ids", self.device, None)
         x = x.contiguous()
-        if selection is not None:
-            params["mla_selection"] = selection
-        elif bcm.gathered and self.indexer_mode != "external":
+        if bcm.gathered and self.indexer_mode != "external":
             # Sinks and windows live on the gathered kernels: the selection (window, visible prefix
             # or the indexer's picks, with the indexer planes updated first) is made here and the
             # graph runs the rest of the block through it
@@ -1597,173 +1377,9 @@ class MLAttention(Module):
                 position, positions, position_ids, None, cache_seqlens,
             )
         y = bcm.step(x, params, cache_seqlens, block_table, position, positions, position_ids)
-        if y is not None or selection is not None:
+        if y is not None:
             params.pop("mla_selection", None)
-            params.pop("mla_shared_history", None)
         return y
-
-
-    def decode_ring(self, x, bsz, seqlen, params, cache_seqlens):
-        """Cached attention over the layer's window rings, read as a paged cache through the slots' block table"""
-        rsg = params.get("recurrent_states")
-        assert rsg is not None and len(rsg) == bsz, \
-            "MLAttention: a window-ring layer attends over a cache through the recurrent states of its rows"
-        if rsg[0].exported:
-            rsl = self.tp_recurrent_lookup[rsg[0].cache]
-        else:
-            rsl = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0))
-        host_seqlens = _host_seqlens(params, cache_seqlens)
-        plan = self._ring_plan(params, rsg, rsl, bsz, seqlen, host_seqlens, cache_seqlens)
-        pieces, bt, k_len, visible = plan
-        self._export_selection(params, visible, bsz, seqlen)
-
-        moved = False
-        if (
-            seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
-            params.get("causal", True) and params.get("inv_freq") is None and
-            not (self._lora_any and params.get("use_lora", True))
-        ):
-            # A decode step always fits the ring in one piece
-            _, _, drops, keeps, ring_seqlens, sel = pieces[0]
-            for rs, drop, keep in zip(rsg, drops, keeps):
-                rsl.move(rs.slot, drop, keep)
-            moved = True
-            y = self.bc_mla_step(x, params, rsl.layer, bt, ring_seqlens, selection = (sel, k_len))
-            if y is not None:
-                return y
-
-        # Sub-chunk long prefills by grouping ring pieces up to _mla_sub_chunk tokens so q/q_lat/o_lat/o
-        # transients stay bounded just like the paged path, while preserving exact ring shifts
-        if _mla_sub_chunk > 0 and bsz * seqlen > _mla_sub_chunk and len(pieces) > 1:
-            sub_seq = max(1, _mla_sub_chunk // bsz)
-            position = params.get("position", 0)
-            positions = get_for_device(params, "positions", self.device, None)
-            position_ids = get_for_device(params, "position_ids", self.device, None)
-            inv_freq = get_for_device(params, "inv_freq", self.device, None)
-            out = None
-            pi = 0
-            while pi < len(pieces):
-                t0 = pieces[pi][0]
-                dt = 0
-                grp = []
-                while pi < len(pieces) and (not grp or dt + pieces[pi][1] <= sub_seq):
-                    a, m, drops, keeps, r_sl, sel = pieces[pi]
-                    grp.append((a - t0, m, drops, keeps, r_sl, sel))
-                    dt += m
-                    pi += 1
-                t1 = t0 + dt
-                x_sub = x[:, t0:t1]
-                if not x_sub.is_contiguous():
-                    x_sub = x_sub.contiguous()
-                cs_sub = cache_seqlens if t0 == 0 else (cache_seqlens + t0)
-                hs_sub = host_seqlens if t0 == 0 else [h + t0 for h in host_seqlens]
-                pos_sub = position + t0
-                poss_sub = None if positions is None else (positions if t0 == 0 else positions + t0)
-                pids_sub = None if position_ids is None else position_ids[:, t0:t1].contiguous()
-                sub_plan = (grp, bt, k_len, visible)
-                o_sub = self._attend(
-                    x_sub, bsz, dt, params, None, None, bt, cs_sub,
-                    append = None,
-                    host_seqlens = hs_sub,
-                    pos_override = (pos_sub, poss_sub, pids_sub, inv_freq),
-                    sub_chunked = True,
-                    ring = (rsl, rsg, sub_plan, False),
-                )
-                if out is None:
-                    out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
-                out[:, t0:t1].copy_(o_sub)
-                del o_sub
-            return out
-
-        return self._attend(
-            x, bsz, seqlen, params, None, None, bt, cache_seqlens,
-            append = None,
-            host_seqlens = host_seqlens,
-            ring = (rsl, rsg, plan, moved),
-        )
-
-
-    def _ring_plan(self, params, rsg, rsl, bsz, seqlen, host_seqlens, cache_seqlens) -> tuple:
-        """
-        Returns (pieces, block_table, k_len, visible) for a chunk. A chunk that doesn't fit the ring is split
-        (ring_pieces); each piece is (first row, rows, drops, keeps, ring_seqlens, selection), with the selection
-        relative to the ring's first row. Shared by all ring layers on a device, so cached in params.
-        """
-        key = ("mla_ring", self.device, seqlen, tuple((rs.slot, rs.position, rs.window_beg) for rs in rsg))
-        plan = params.get(key)
-        if plan is not None:
-            return plan
-        from ..cache.mla import ring_pieces, ring_drop
-        from ..util.device_copy import host_to_device
-        rows, window = rsl.ring_rows, rsl.window
-        assert window == self.window
-        assert all(rs.position == t for rs, t in zip(rsg, host_seqlens)), \
-            "MLAttention: window-ring states out of step with the K/V positions of their rows"
-        fills = [rs.position - rs.window_beg for rs in rsg]
-        begs = [rs.window_beg for rs in rsg]
-        assert all(0 <= f <= rows for f in fills)
-
-        visible = self._visible_indices(bsz, seqlen, host_seqlens, self.device, params, cache_seqlens)
-        indices, k_len = visible
-        sizes = ring_pieces(seqlen, rows, window)
-        assert len(sizes) == 1 or not params.get("recurrent_history"), \
-            f"MLAttention: a pass of {seqlen} rows that may be rewound does not fit a window ring of {rows} rows"
-        pieces = []
-        a = 0
-        for m in sizes:
-            drops = [ring_drop(f, m, rows, window) for f in fills]
-            fills = [f - d for f, d in zip(fills, drops)]
-            begs = [b + d for b, d in zip(begs, drops)]
-            ring_seqlens = host_to_device(torch.tensor(fills, dtype = torch.int32), self.device)
-            sel = indices.view(bsz, seqlen, -1)[:, a : a + m]
-            if any(begs):
-                beg = host_to_device(torch.tensor(begs, dtype = torch.int32), self.device)
-                sel = sel - beg.view(bsz, 1, 1)
-                sel = torch.where(sel >= 0, sel, sel.new_full((), -1))
-            sel = sel.reshape(bsz * m, -1).contiguous()
-            pieces.append((a, m, drops, list(fills), ring_seqlens, sel))
-            fills = [f + m for f in fills]
-            a += m
-        plan = (pieces, rsl.block_table(tuple(rs.slot for rs in rsg)), k_len, visible)
-        params[key] = plan
-        return plan
-
-
-    def _attend_ring(self, ring, q_lat, q_pe, ckv, k_pe, bsz, seqlen, params):
-        """Append to the rings and attend, piece by piece (see _ring_plan). Returns the head-major latent
-        output; for a split chunk it is written over q_lat"""
-        from ..cache import CacheLayer_MLA_quant
-        rsl, rsg, (pieces, bt, k_len, _), moved = ring
-        layer = rsl.layer
-        if isinstance(layer, CacheLayer_MLA_quant):
-            ckv_cache, sk, kpe_cache, bits = layer.get_qc()
-            qc = (sk, bits)
-        else:
-            ckv_cache, kpe_cache = layer.get_kv(None, None)
-            qc = None
-        H, D_c, D_r = self.num_q_heads, self.kv_lora_rank, self.qk_rope_head_dim
-        whole = len(pieces) == 1
-        for i, (a, m, drops, keeps, ring_seqlens, sel) in enumerate(pieces):
-            if i or not moved:
-                for rs, drop, keep in zip(rsg, drops, keeps):
-                    rsl.move(rs.slot, drop, keep)
-            if whole:
-                ckv_p, kpe_p, q_lat_p, q_pe_p = ckv, k_pe, q_lat, q_pe
-            else:
-                ckv_p = ckv.reshape(bsz, seqlen, D_c)[:, a : a + m].contiguous()
-                kpe_p = k_pe.reshape(bsz, seqlen, D_r)[:, a : a + m].contiguous()
-                q_lat_p = q_lat.view(H, bsz, seqlen, D_c)[:, :, a : a + m].reshape(H, bsz * m, D_c).contiguous()
-                q_pe_p = q_pe.reshape(bsz, seqlen, H, D_r)[:, a : a + m].contiguous()
-            layer.update_kv_direct(ring_seqlens, bt, ckv_p, kpe_p, m)
-            o = self._attend_sparse(
-                q_lat_p, q_pe_p, bsz, m, params, ckv_cache, kpe_cache, bt, sel, qc,
-                pool_len = max(keeps) + m, k_len = k_len,
-            )
-            if whole:
-                return o
-            q_lat.view(H, bsz, seqlen, D_c)[:, :, a : a + m].copy_(o.view(H, bsz, m, D_c))
-            del o, q_lat_p, q_pe_p, ckv_p, kpe_p
-        return q_lat
 
 
     def decode_flash_attn_nc(
@@ -1814,13 +1430,8 @@ class MLAttention(Module):
         if cache is None or self.device is None:
             return None
         from ..cache import CacheLayer_MLA_quant, CacheLayer_MLA_fp16
-        if self.window_ring:
-            if not hasattr(cache, "get_recurrent_layer"):
-                return None
-            layer = cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0)).layer
-        else:
-            layer = cache if not hasattr(cache, "layers") else \
-                cache.layers[self.layer_idx, params.get("layer_instance") or 0]
+        layer = cache if not hasattr(cache, "layers") else \
+            cache.layers[self.layer_idx, params.get("layer_instance") or 0]
         quant = isinstance(layer, CacheLayer_MLA_quant)
         if not quant and not isinstance(layer, CacheLayer_MLA_fp16):
             return None
@@ -1919,14 +1530,10 @@ class MLAttention(Module):
                 storage += sum(stc.get_tensor_sizes(f"{self.key}.{self.key_indexer}.{n}"))
         for cl in self.cache_layers:
             storage += cl.storage_size()
-        for rl in self.recurrent_layers:
-            storage += rl.storage_size()
         overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0
         for cl in self.cache_layers:
             overhead_s += cl.overhead_size()
-        for rl in self.recurrent_layers:
-            overhead_s += rl.layer.overhead_size()
         # Per-token transients: q (nope + pe) and its absorbed latent form, the latent attention
         # output and the unfolded o rows, plus the new latent/rope row itself
         overhead_s += self.num_q_heads * (self.qk_head_dim + self.kv_lora_rank + self.qk_rope_head_dim) \
@@ -1998,7 +1605,6 @@ class MLAttention(Module):
             **{name: (producer.send(t) if (t := getattr(self, name)) is not None else None)
                for name in self._tp_tensors},
             "cache_layers": [cl.tp_export(plan) for cl in self.cache_layers],
-            "recurrent_layers": [rl.tp_export(plan) for rl in self.recurrent_layers],
             "device": self.device,
         }
 
@@ -2041,13 +1647,6 @@ class MLAttention(Module):
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
                     module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
-            recurrent_layers = exported.get("recurrent_layers", ())
-            if len(recurrent_layers):
-                module.has_split_cache = True
-                for rl in recurrent_layers:
-                    rli = rl["cls"](module, **rl["args"])
-                    module.recurrent_layers.append(rli)
-                    module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
 
         if not kwargs.get("skip_reduction"):
             module.tp_reduce = True

@@ -110,7 +110,7 @@ class SparseHead:
             next step's lookup. Its width may differ from the head's input width
         """
         self.linear = linear
-        self.device = torch.device(linear.device)
+        self.device = linear.device
         self.k = linear.in_features
         self.capacity = min(capacity, vocab_size)
         self.vocab_size = vocab_size
@@ -124,8 +124,6 @@ class SparseHead:
         self.enabled = True
 
         dev = self.device
-        excl = [i for i in (exclude_ids or ()) if 0 <= i < vocab_size]
-        self._exclude_ids = torch.tensor(excl, dtype = torch.long, device = dev) if excl else None
         self.counts = torch.zeros((vocab_size,), dtype = torch.float, device = dev)
         # Sized like the largest column buffer (capacity rounded to the kernel's 128-column tiles)
         self.cols = torch.full(((self.capacity + 127) // 128 * 128,), -1, dtype = torch.long, device = dev)
@@ -367,9 +365,6 @@ class SparseHead:
     def rebuild(self):
         """Move the subset toward the current top-capacity ids, with hysteresis against near-tie churn"""
         counts = self.counts
-        if self._exclude_ids is not None:
-            counts = counts.clone()
-            counts[self._exclude_ids] = 0.0
         cand_counts, cand = torch.topk(counts, self.capacity)
         valid = cand_counts > 0
         cand, cand_counts = cand[valid], cand_counts[valid]
@@ -495,7 +490,7 @@ class SparseHead:
         When the sparse head is off, probe rounds keep measuring the miss rate so it can come back
         """
         self.rounds += 1
-        if not self.populated or self.linear.lora_a_tensors:
+        if not self.populated:
             return False
         if self.probe_interval and self.rounds % self.probe_interval == 0:
             return "probe"
@@ -530,12 +525,12 @@ class SparseHead:
         return logits
 
 
-    def _transform(self, v: torch.Tensor, head_softcap: bool = True, head_pre_scale: bool = True) -> torch.Tensor:
+    def _transform(self, v: torch.Tensor) -> torch.Tensor:
         """The Linear's output transforms (scales, softcap), all monotone: applied to scores, never needed for ranks"""
         lin = self.linear
-        if lin.pre_scale != 1.0 and head_pre_scale:
+        if lin.pre_scale != 1.0:
             v = v * lin.pre_scale
-        if lin.softcap != 0.0 and head_softcap:
+        if lin.softcap != 0.0:
             v = torch.tanh(v / lin.softcap) * lin.softcap
         if lin.post_scale != 1.0:
             v = v * lin.post_scale
@@ -597,36 +592,17 @@ class SparseHead:
         )
 
 
-    def topk(
-        self,
-        x: torch.Tensor,
-        k: int,
-        scale: float = 1.0,
-        softcap: float = 0.0,
-        head_softcap: bool = True,
-        head_pre_scale: bool = True,
-        vocab_size: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Top-k (scores, vocabulary ids) per position over the subset, scores scaled and softcapped the way the
-        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly. head_softcap = False
-        leaves out the head's own softcap (the drafter then applies its own rule, or none); head_pre_scale = False
-        likewise leaves out target pre_scale (output_multiplier) when the drafter expects bare linear logits;
-        vocab_size filters out padding columns if the subset was built against a padded vocabulary
+        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly
         """
         shape = x.shape[:-1]
-        n = self.n_active
-        logits = self._logits(x.reshape(-1, x.shape[-1]))[:, :n]
-        cols = self.cols[:n]
-        if vocab_size is not None and vocab_size < self.vocab_size:
-            valid = (cols >= 0) & (cols < vocab_size)
-            logits = logits[:, valid]
-            cols = cols[valid]
-        logits = self._transform(logits, head_softcap, head_pre_scale) * scale
+        logits = self._transform(self._logits(x.reshape(-1, x.shape[-1]))) * scale
         if softcap > 0.0:
             logits = torch.tanh(logits / softcap) * softcap
         unary, idx = torch.topk(logits, min(k, logits.shape[-1]), dim = -1, sorted = False)
-        return unary.view(*shape, -1), cols[idx].view(*shape, -1)
+        return unary.view(*shape, -1), self.cols[idx].view(*shape, -1)
 
 
     # Persistence

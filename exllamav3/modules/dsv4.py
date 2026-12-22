@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from ..model.config import Config
 from ..model.model_tp_alloc import TPAllocation
 from .module import Module
-from .linear import Linear, has_runtime_lora, lora_epoch
+from .linear import Linear
 from .quant import LinearFP16, LinearFP16Packed
 from .rmsnorm import RMSNorm
 from ..ext import exllamav3_ext as ext
@@ -27,9 +27,6 @@ dsv4_batch_eager = os.environ.get("EXL3_DSV4_BATCH_EAGER", "1") != "0"
 # Capture the batched step as one CUDA graph per (cache layer, B, S) after two warmup
 # runs; EXL3_DSV4_BATCH_GRAPH=0 keeps the eager batched chain
 dsv4_batch_graph = os.environ.get("EXL3_DSV4_BATCH_GRAPH", "1") != "0"
-# Prefill internal sub-chunk size (tokens) for cached causal DSV4/DSA attention, bounding
-# q / out / compressor / indexer query scratch on large chunks; 0 disables
-_dsv4_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..constants import PAGE_SIZE
 
 # Reference: transformers models/deepseek_v4 (paper §2)
@@ -143,8 +140,6 @@ class DSV4Compressor:
         self.fused_ready = False
         self.fused_inv_freq = None
         self.fused_norm_w = None
-        self._lora_epoch = -1
-        self._lora_any = False
 
 
     def make_bc(self, inv_freq):
@@ -238,12 +233,9 @@ class DSV4Compressor:
         bsz, seq, _ = x.shape
         if not self.fused_ready:
             self._build_fused()
-        if self._lora_epoch != lora_epoch.value:
-            self._lora_epoch = lora_epoch.value
-            self._lora_any = has_runtime_lora(self.wkv, self.wgate)
         # The BC companion bypasses Linear.forward, which must run during conversion so the
-        # capture/override machinery sees the projection inputs, and while a runtime LoRA is attached
-        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and not (self._lora_any and params.get("use_lora", True)) and \
+        # capture/override machinery sees the projection inputs
+        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and \
             not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         if use_bc:
             self.bc.run(x[0], buf_kv, buf_gate, ovl, dest_a, dest_b, position, None, None,
@@ -467,9 +459,6 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
-        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
-        self._lora_epoch = -1
-        self._lora_any = False
 
         if num_q_heads == 0:
             # Zero-width TP shard: no weights, no state, no caps (keeps the rank out of
@@ -639,9 +628,6 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
-        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
-        self._lora_epoch = -1
-        self._lora_any = False
 
         # Hybrid cache pattern: fixed-size per-slot recurrent state (SWA ring, compressor
         # sub-window buffers, overlap snapshots) plus, for CSA/HCA layers, paged pools that
@@ -731,9 +717,6 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
-        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
-        self._lora_epoch = -1
-        self._lora_any = False
         self._bc_dsa_batch = {}
         self._bc_dsa = {}
         self.wo_a_multi = None
@@ -1135,7 +1118,7 @@ class DSV4Attention(Module):
             self._build_woa_multi()
 
         use_mg = (
-            self.wo_a_multi is not None and bsz == 1 and seq <= 32 and not (self._lora_any and params.get("use_lora", True))
+            self.wo_a_multi is not None and bsz == 1 and seq <= 32
             and not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         )
         if use_mg:
@@ -1169,23 +1152,8 @@ class DSV4Attention(Module):
         return self.wo_b.forward(o, params, out_dtype = out_dtype or self.out_dtype)
 
 
-    def _lora_refresh(self):
-        # The DSV4 decode graphs and fused projection fans read trellis/bc weights directly and
-        # have no LoRA stage: fall back to the Linear.forward path while any projection carries
-        # a runtime LoRA (recomputed on lora_epoch)
-        self._lora_epoch = lora_epoch.value
-        projs = [self.q_a, self.q_b, self.wkv, *self.wo_a, self.wo_b,
-                 self.idx_wq_b, self.idx_wk, self.idx_weights]
-        if self.compressor is not None:
-            projs += [self.compressor.wkv, self.compressor.wgate]
-        if self.indexer is not None:
-            projs += [self.indexer.wkv, self.indexer.wgate]
-        self._lora_any = has_runtime_lora(*projs)
-
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
-        if self._lora_epoch != lora_epoch.value:
-            self._lora_refresh()
         if self.num_q_heads == 0:
             # Zero-width TP shard: contribute nothing, keep the collective aligned
             y = torch.zeros_like(x, dtype = out_dtype or self.out_dtype)
@@ -1400,14 +1368,13 @@ class DSV4Attention(Module):
         if cache is None or self.device is None or self.indexer_mode != "full":
             return
         rows = params["batch_shape"][1]
-        q_rows = min(rows, _dsv4_sub_chunk) if _dsv4_sub_chunk > 0 else rows
         ec = cache.layers[self.kv_source, params.get("layer_instance") or 0].capacity
         if ec <= self.index_topk:
             return   # cache too small to ever reach the top-k regime
-        slab = min(q_rows, self.SCORE_SLAB + 16)
+        slab = min(rows, self.SCORE_SLAB + 16)
         n = slab * max(128, 1 << (ec - 1).bit_length())
         # Attention and indexer queries, live while it is scored
-        n += q_rows * (self.num_q_heads * self.head_dim + self.index_n_heads * self.index_head_dim)
+        n += rows * (self.num_q_heads * self.head_dim + self.index_n_heads * self.index_head_dim)
         bs = self.candidate_block_size
         if self.candidate_mode == "source" and ec > self.candidate_topk_blocks * bs:
             # Block maxima of a slab, live twice while the tail block is appended, and the candidate mask
@@ -1539,7 +1506,7 @@ class DSV4Attention(Module):
         # owner's (6, MAX_B) array and block-table static, the input pointer is the only
         # patched parameter. Declines (no fan / non-exl3 projections) fall through to the
         # eager batched body below
-        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32 and not (self._lora_any and params.get("use_lora", True)):
+        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32:
             if not hasattr(self, "_bc_dsa_batch"):
                 self._bc_dsa_batch = {}
             bcd = self._bc_dsa_batch.get(id(rsl))
@@ -1630,11 +1597,8 @@ class DSV4Attention(Module):
                     qi[..., -self.rope_head_dim:], qi[..., -self.rope_head_dim:],
                     None, None, self.inv_freq_compress, 0, a_pos, None,
                     int(RopeStyle.GPTJ), 1.0, None, None, 1e-6, 0.0, 0.0, 0, 1, 0)
-                if self._lora_any and params.get("use_lora", True):
-                    wts = self.idx_weights.forward(x.view(1, R, -1), params, out_dtype = torch.half).view(R, Hi)
-                else:
-                    wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
-                    self.idx_weights.inner.bc.run(x.view(R, -1), wts)
+                wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
+                self.idx_weights.inner.bc.run(x.view(R, -1), wts)
                 # The score stride and the tile alignment both follow the kv tile, which the
                 # ladder may shrink on small-smem devices (smem.py)
                 from .attention_fn.smem import pick_config, shared_bytes, halving_ladder
@@ -1715,8 +1679,7 @@ class DSV4Attention(Module):
         comp_kv = comp_gate = idx_kv = idx_gate = q_idx = None
         need_q_idx = self.indexer is not None
 
-        lora_any = self._lora_any and params.get("use_lora", True)
-        if self.x_fan is not None and rows <= 32 and not lora_any:
+        if self.x_fan is not None and rows <= 32:
             f = self.x_fan
             shapes = [(self.q_a.out_features,), (self.head_dim,)]
             if self.compressor is not None:
@@ -1753,7 +1716,7 @@ class DSV4Attention(Module):
                 idx_kv = self.indexer.wkv.forward(xf, params)[0]
                 idx_gate = self.indexer.wgate.forward(xf, params)[0]
 
-        if need_q_idx and self.q_fan is not None and rows <= 32 and not lora_any:
+        if need_q_idx and self.q_fan is not None and rows <= 32:
             f2 = self.q_fan
             o2, cptr2, ahad2 = self._fan_outs(f2, "q", rows, [
                 (self.num_q_heads * self.head_dim,),
@@ -1765,7 +1728,7 @@ class DSV4Attention(Module):
                 f2["n"], cptr2)
             q = o2[0]
             q_idx = o2[1].view(1, rows, -1)
-        elif self.qb_multi is not None and rows <= 32 and not lora_any:
+        elif self.qb_multi is not None and rows <= 32:
             q = self._mgemm1(self.qb_multi, q_res, torch.half, "dsv4_qb1_ah")
             # qb_multi stands in when q_b and idx_wq_b can't share a fan, so the indexer query
             # still needs its own projection
@@ -1811,7 +1774,6 @@ class DSV4Attention(Module):
         # (it takes a layer without the per-head q norm): V4.1's pool readers, the owners whose
         # index keys come from idx_wk, the shared top-k and the candidate blocks are not in it
         if pre is None and bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous() \
-                and not (self._lora_any and params.get("use_lora", True)) \
                 and (self.kv_source is None or (self.kv_source == self.layer_idx and self.idx_wk is None)) \
                 and self.candidate_mode is None:
             if not hasattr(self, "_bc_dsa"):
@@ -1827,139 +1789,15 @@ class DSV4Attention(Module):
                     # y is a shared static, overwritten by the next slot's replay; batch
                     # rows are assembled only after all slots have run
                     return y.clone() if copy_static else y
-
-        # Subdivide long cached causal prefill chunks into bounded blocks, maintaining local
-        # ring cursors (pos0, window_beg) across sub-chunks so rs is never mutated mid-layer
-        # and every layer produces the exact same cumulative rs.wshift.
-        sub = _dsv4_sub_chunk
-        if (
-            pre is None and not return_o and
-            sub > 0 and seq > sub and seq > 1 and
-            not params.get("nc_chunk", False) and
-            not any(k in params for k in ("capture", "capture_sens", "quant_preserve"))
-        ):
-            device = x.device
-            slot = rs.slot
-            orig_pos = rs.position
-            orig_wbeg = rs.window_beg
-            cur_pos = orig_pos
-            cur_wbeg = orig_wbeg
-
-            m = self.compress_rate if self.kv_source is not None else 1
-            ec_total = (orig_pos + seq) // m if self.kv_source is not None else 0
-            full_topk_regime = self.indexer_mode is not None and ec_total > self.index_topk
-            bs = self.candidate_block_size
-            sh_parent = params.setdefault("dsv4_shared", {}).setdefault(slot, {}) if full_topk_regime else None
-
-            full_topk = None
-            k_full = 0
-            full_cand = None
-            parent_topk = None
-            parent_klen = 0
-            parent_cand = None
-            if full_topk_regime:
-                if self.indexer_mode == "full":
-                    k_full = min(self.index_topk, ec_total)
-                    k_pad = -(-k_full // 32) * 32
-                    full_topk = torch.full((seq, k_pad), -1, dtype = torch.int32, device = device)
-                    if self.candidate_mode == "source" and ec_total > self.candidate_topk_blocks * bs:
-                        full_cand = torch.ones((seq, ec_total // bs + 1), dtype = torch.bool, device = device)
-                    if self.candidate_mode == "use" and "cand" in sh_parent:
-                        parent_cand = to_device(sh_parent["cand"], device)
-                else:
-                    parent_topk, parent_klen = sh_parent["topk"]
-
-            out = None
-            for t0 in range(0, seq, sub):
-                t1 = min(t0 + sub, seq)
-                dt = t1 - t0
-                x_sub = x[:, t0:t1]
-                if not x_sub.is_contiguous():
-                    x_sub = x_sub.contiguous()
-                ec_sub = (cur_pos + dt) // m if self.kv_source is not None else 0
-                sh_sub = None
-                if full_topk_regime:
-                    sh_sub = {}
-                    if self.indexer_mode == "shared":
-                        if ec_sub > self.index_topk:
-                            sh_sub["topk"] = (parent_topk[t0:t1].contiguous(), parent_klen)
-                    elif parent_cand is not None and ec_sub > self.candidate_topk_blocks * bs:
-                        sh_sub["cand"] = parent_cand[t0:t1, : ec_sub // bs + 1].contiguous()
-
-                y_sub, sub_wshift = self._forward_cached_one_chunk(
-                    x_sub, params, rs, rsl, out_dtype,
-                    pre = None, return_o = False, kl = kl, bt_row = bt_row,
-                    pos0 = cur_pos, ring_beg = cur_wbeg, shared_override = sh_sub,
-                )
-                if out is None:
-                    out = torch.empty((1, seq, y_sub.shape[-1]), dtype = y_sub.dtype, device = y_sub.device)
-                out[:, t0:t1].copy_(y_sub)
-                del y_sub
-
-                if full_topk_regime and self.indexer_mode == "full":
-                    if "topk" in sh_sub:
-                        idx_sub = sh_sub["topk"][0]
-                        full_topk[t0:t1, : idx_sub.shape[1]].copy_(idx_sub)
-                    else:
-                        # Early sub-chunk ran in dense-pool mode while the full chunk is sparse;
-                        # synthesize the exact causal visible prefix for any shared-indexer reader
-                        vis = (cur_pos + 1 + torch.arange(dt, device = device)) // m
-                        cols = torch.arange(full_topk.shape[1], dtype = torch.int32, device = device)
-                        full_topk[t0:t1] = torch.where(
-                            cols.unsqueeze(0) < vis.clamp(max = ec_sub).unsqueeze(1),
-                            cols.unsqueeze(0), full_topk.new_full((), -1),
-                        )
-                    if full_cand is not None:
-                        if "cand" in sh_sub:
-                            c_sub = sh_sub["cand"]
-                            full_cand[t0:t1, : c_sub.shape[1]].copy_(c_sub)
-                        else:
-                            full_cand[t0:t1, : ec_sub // bs + 1].fill_(False)
-
-                cur_pos += dt
-                cur_wbeg += sub_wshift
-
-            rs.wshift = cur_wbeg - orig_wbeg
-            if full_topk_regime and self.indexer_mode == "full":
-                sh_parent["topk"] = (full_topk, k_full)
-                if full_cand is not None:
-                    sh_parent["cand"] = full_cand
-            return out
-
-        y, wshift = self._forward_cached_one_chunk(
-            x, params, rs, rsl, out_dtype,
-            pre = pre, return_o = return_o, kl = kl, bt_row = bt_row,
-            pos0 = rs.position, ring_beg = rs.window_beg, shared_override = None,
-        )
-        if wshift is not None:
-            rs.wshift = wshift
-        return y
-
-
-    def _forward_cached_one_chunk(
-        self,
-        x,
-        params,
-        rs,
-        rsl,
-        out_dtype,
-        pre = None,
-        return_o = False,
-        kl = None,
-        bt_row = None,
-        pos0: int = 0,
-        ring_beg: int = 0,
-        shared_override: dict | None = None,
-    ):
-        _, seq, _ = x.shape
         device = x.device
+        pos0 = rs.position
         slot = rs.slot
 
         if not self.x_fan_ready:
             self._build_x_fan()
 
         converting = any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
-        use_fan = self.x_fan is not None and seq <= 32 and not converting and not (self._lora_any and params.get("use_lora", True))
+        use_fan = self.x_fan is not None and seq <= 32 and not converting
         ec = (pos0 + seq) // self.compress_rate if self.kv_source is not None else 0
         topk_regime = self.indexer_mode is not None and ec > self.index_topk
         q_idx_pre = None
@@ -2034,9 +1872,10 @@ class DSV4Attention(Module):
         # positions, so no temp/index tensors are built. The ring itself is updated AFTER
         # attention: the shift/rebase branches move rows the kernel reads in place
         w = self.sliding_window
-        n_prev = min(w - 1, pos0 - ring_beg, pos0)
+        n_prev = min(w - 1, pos0 - rs.window_beg, pos0)
         win_floor = pos0 - n_prev
         ring = rsl.ring[slot]
+        ring_beg = rs.window_beg
 
         indices = None
         k_len = 0
@@ -2109,7 +1948,7 @@ class DSV4Attention(Module):
         # mode. Indexer scoring chain is skipped (key pool is still maintained for later).
         # Index sources publish their selection per slot for the layers sharing it (V4.1)
         if topk_regime:
-            sh = shared_override if shared_override is not None else params.setdefault("dsv4_shared", {}).setdefault(slot, {})
+            sh = params.setdefault("dsv4_shared", {}).setdefault(slot, {})
             if self.indexer_mode == "full":
                 sh["topk"] = self._indexer_topk(
                     x, params, q_res, kl.pool_idx.view(-1, kl.D_i), ec, pos0, q_idx_pre,
@@ -2117,12 +1956,10 @@ class DSV4Attention(Module):
             indices, k_len = sh["topk"]
 
         qc = None
-        stage_host = False
         if self.kv_source is not None:
             pool_c, pool_r = kl.pool_c_view(), kl.pool_r
             qc = kl.qc()
             bt = bt_row
-            stage_host = bool(getattr(kl, "sysmem", False))
         else:
             pool_c = x.new_empty((1, self.head_dim - self.rope_head_dim), dtype = torch.half)
             pool_r = x.new_empty((1, self.rope_head_dim), dtype = torch.half)
@@ -2138,7 +1975,7 @@ class DSV4Attention(Module):
             indices = indices, k_len = k_len, pool_len = pool_len, q_pos0 = pos0,
             compress_rate = dense_m, scale = self.sm_scale,
             derot_inv_freq = self._rope_type_neg(), groups = self.o_groups, group_major = True,
-            page_size = epp, qc = qc, stage_host = stage_host,
+            page_size = epp, qc = qc,
             out = torch.empty((self.o_groups, seq, hpg * self.head_dim), dtype = torch.half, device = device),
             # Image chunk (vision): bidirectional over the chunk, own window into history
             nc_chunk = bool(params.get("nc_chunk", False)),
@@ -2150,16 +1987,15 @@ class DSV4Attention(Module):
         # fits; SWA-style page shift for small appends near the ring end; a window rebase
         # for chunks that overflow the ring outright. All layers compute the same wshift
         # for the same forward, so setting it is idempotent
-        offset = pos0 - ring_beg
+        offset = pos0 - rs.window_beg
         pos_end = pos0 + seq
-        wshift = 0
         if offset + seq <= rsl.ring_rows:
             ring[offset : offset + seq].copy_(kv[0])
         elif seq < PAGE_SIZE:
             need = offset + seq - rsl.ring_rows
             shift = -(-need // PAGE_SIZE) * PAGE_SIZE
             ring[:rsl.ring_rows - shift].copy_(ring[shift:].clone())
-            wshift = shift
+            rs.wshift = shift
             ring[offset - shift : offset - shift + seq].copy_(kv[0])
         else:
             new_beg = max(pos_end - (w - 1), 0) // PAGE_SIZE * PAGE_SIZE
@@ -2171,9 +2007,9 @@ class DSV4Attention(Module):
                 src0 = pos0 - n_from_ring - ring_beg
                 ring[:n_from_ring].copy_(ring[src0 : src0 + n_from_ring].clone())
             ring[n_from_ring : n_keep].copy_(kv[0, seq - n_from_kv:])
-            wshift = new_beg - ring_beg
+            rs.wshift = new_beg - rs.window_beg
 
         if return_o:
-            return out, wshift
-        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype), wshift
+            return out
+        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype)
 

@@ -1,10 +1,8 @@
 from __future__ import annotations
 from typing_extensions import override
-import os
 import torch
 from ..model.config import Config
 from ..util.tensor import to2, get_for_device, g_tensor_cache
-from ..util.backend import DECODE_MAX_BSZ
 from ..ext import exllamav3_ext as ext
 from . import Module, RMSNorm
 from .short_conv import CausalConv
@@ -40,12 +38,8 @@ SLOT_BLOCKS = 1
 NUM_PREV = 2
 
 # Decode-sized steps run each half of a site as one call (ext.BC_AttnResidual)
-BC_MAX_BSZ = DECODE_MAX_BSZ
+BC_MAX_BSZ = 8
 BC_MAX_QLEN = 16
-BC_MAX_ROWS = 128
-
-# Prefill internal sub-chunk size (tokens across batch) for bounding AttnResidual fp32 mix/gate scratch; 0 disables
-_ar_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 # Rows from which the message gates run as tiled kernels (gate_many)
 GATE_MANY_ROWS = 257
@@ -220,7 +214,6 @@ class AttnResidual(Module):
         self.use_kernels = False
         self.norm_w = None              # (1 or roles, hidden) fp32
         self.gate_w = None              # down (gates, rank, 2 * hidden), forget, gain (gates, rank, hidden) fp32
-        self.gate_w_fp16 = None         # exact fp16 copy of gate_w for gate_many (halves weight bandwidth)
         self.gate_many = False          # prefill-sized gates through gate_many (weights exact in half precision)
         self.bc = None
         self.bc_scratch = {}
@@ -253,7 +246,6 @@ class AttnResidual(Module):
             for i, g in enumerate(self.gates):
                 g.down, g.forget_t, g.gain_t = (w[i] for w in self.gate_w)
             self.gate_many = gate_weights_exact(*self.gate_w)
-            self.gate_w_fp16 = tuple(w.half().contiguous() for w in self.gate_w) if self.gate_many else None
 
     @override
     def unload(self):
@@ -263,7 +255,6 @@ class AttnResidual(Module):
         self.use_kernels = False
         self.norm_w = None
         self.gate_w = None
-        self.gate_w_fp16 = None
         self.gate_many = False
         self.bc = None
         self.bc_scratch = {}
@@ -370,51 +361,35 @@ class AttnResidual(Module):
         tuple of them, one per role"""
         bsz, seq_len = x.shape[:2]
         rows = bsz * seq_len
-        if bsz <= BC_MAX_BSZ and seq_len <= BC_MAX_QLEN and rows <= BC_MAX_ROWS:
+        if bsz <= BC_MAX_BSZ and seq_len <= BC_MAX_QLEN:
             y = self._bc_mix(x, later_pass, True)
             return y[0] if y.shape[0] == 1 else tuple(y.unbind(0))
         self._norm_weights()
         if not later_pass:
             y = self._mix_kernel(x, self.src_slots, self.queries, True)
         else:
-            n_roles = self.msg_queries.shape[0]
+            a = torch.empty((self.queries.shape[0], rows, self.hidden_size), dtype = torch.float, device = x.device)
+            m = torch.empty((self.msg_queries.shape[0], rows, self.hidden_size), dtype = torch.float, device = x.device)
             gate_eps = self.gates[0].rms_norm_eps
-            y = torch.empty((n_roles, bsz, seq_len, self.hidden_size), dtype = torch.half, device = x.device)
-            sub = _ar_sub_chunk
-            sub_seq = max(1, sub // bsz) if (sub > 0 and rows > sub and seq_len > 1) else seq_len
-            for t0 in range(0, seq_len, sub_seq):
-                t1 = min(t0 + sub_seq, seq_len)
-                dt = t1 - t0
-                r_sub = bsz * dt
-                x_sub = x[:, t0:t1]
-                if not x_sub.is_contiguous():
-                    x_sub = x_sub.contiguous()
-                a = torch.empty((self.queries.shape[0], r_sub, self.hidden_size), dtype = torch.float, device = x.device)
-                m = torch.empty((n_roles, r_sub, self.hidden_size), dtype = torch.float, device = x.device)
-                rms_a = torch.empty((a.shape[0], r_sub), dtype = torch.float, device = x.device)
-                rms_m = torch.empty((n_roles, r_sub), dtype = torch.float, device = x.device)
-                ext.attn_res_mix2(
-                    x_sub, self.src_slots, self.queries, a, self.prev_slots, self.msg_queries, m, self.mix_eps,
-                    rms0 = rms_a, rms1 = rms_m, rms_eps = gate_eps,
+            rms_a = torch.empty((a.shape[0], rows), dtype = torch.float, device = x.device)
+            rms_m = torch.empty((m.shape[0], rows), dtype = torch.float, device = x.device)
+            ext.attn_res_mix2(
+                x, self.src_slots, self.queries, a, self.prev_slots, self.msg_queries, m, self.mix_eps,
+                rms0 = rms_a, rms1 = rms_m, rms_eps = gate_eps,
+            )
+            assert a.shape[0] in (1, m.shape[0])
+            y = torch.empty((m.shape[0], bsz, seq_len, self.hidden_size), dtype = torch.half, device = x.device)
+            if (
+                self.gate_many and rows >= GATE_MANY_ROWS and self.norm_w is not None and
+                gate_many_ok(m.shape[0], rows, self.hidden_size, self.gate_w[0].shape[1])
+            ):
+                gate_many(a, m, *self.gate_w, self.norm_w, y, rms_a, rms_m, self.norms[0].rms_norm_eps)
+            else:
+                # (decode rows: the low-rank products per row in the kernels; more rows: as matrix products)
+                ext.attn_res_gate(
+                    a, m, *self.gate_w, self.norm_w, y, gate_eps, self.norms[0].rms_norm_eps,
+                    rms_a = rms_a, rms_m = rms_m,
                 )
-                assert a.shape[0] in (1, n_roles)
-                y_sub = y if (t0 == 0 and t1 == seq_len) else torch.empty(
-                    (n_roles, bsz, dt, self.hidden_size), dtype = torch.half, device = x.device
-                )
-                if (
-                    self.gate_many and r_sub >= GATE_MANY_ROWS and self.norm_w is not None and
-                    gate_many_ok(n_roles, r_sub, self.hidden_size, self.gate_w[0].shape[1])
-                ):
-                    gate_many(a, m, *(self.gate_w_fp16 or self.gate_w), self.norm_w, y_sub, rms_a, rms_m, self.norms[0].rms_norm_eps)
-                else:
-                    # (decode rows: the low-rank products per row in the kernels; more rows: as matrix products)
-                    ext.attn_res_gate(
-                        a, m, *self.gate_w, self.norm_w, y_sub, gate_eps, self.norms[0].rms_norm_eps,
-                        rms_a = rms_a, rms_m = rms_m,
-                    )
-                if y_sub is not y:
-                    y[:, :, t0:t1].copy_(y_sub)
-                del a, m, rms_a, rms_m, y_sub
         return y[0] if y.shape[0] == 1 else tuple(y.unbind(0))
 
     def mix_norm(self, x: torch.Tensor, params: dict, norm):
@@ -459,7 +434,7 @@ class AttnResidual(Module):
         conv = self.conv
         if not (
             x.is_cuda and y.dim() == 3 and y.dtype == torch.float and x.dtype == torch.float and
-            y.shape[0] <= BC_MAX_BSZ and y.shape[1] <= BC_MAX_QLEN and y.shape[0] * y.shape[1] <= BC_MAX_ROWS and
+            y.shape[0] <= BC_MAX_BSZ and y.shape[1] <= BC_MAX_QLEN and
             x.is_contiguous() and y.is_contiguous() and
             not ("quant_preserve" in params or "capture" in params) and
             (conv is None or (not conv.dynamic and conv.weight is not None))
@@ -512,7 +487,7 @@ class AttnResidual(Module):
         x = x.float()
         if x.is_cuda:
             x = x.contiguous()
-            if x.shape[0] <= BC_MAX_BSZ and x.shape[1] <= BC_MAX_QLEN and x.shape[0] * x.shape[1] <= BC_MAX_ROWS and not self.norms:
+            if x.shape[0] <= BC_MAX_BSZ and x.shape[1] <= BC_MAX_QLEN and not self.norms:
                 y = self._bc_mix(x, False, False)[0]
             else:
                 y = self._mix_kernel(x, self.src_slots, self.queries, False)[0]

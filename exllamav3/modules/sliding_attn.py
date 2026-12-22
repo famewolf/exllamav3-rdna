@@ -1,16 +1,14 @@
 from __future__ import annotations
 from typing_extensions import override
-import os
 import torch
 from ..model.config import Config
 from ..util.device_copy import host_to_device
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2, g_tensor_cache
 from . import Module, Linear, RMSNorm, LayerNorm
-from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
@@ -29,9 +27,6 @@ from .short_conv import assign_conv_tails, make_tail_bank
 # (off by default on ROCm: the RDNA multi-matrix GEMVs do not take sliced bundles, which would fall back to
 # the cooperative GEMM)
 _qkv_slice_enable = QKV_SLICE
-# Prefill internal sub-chunk size (tokens across batch) for cached causal sliding-window
-# attention, bounding Q/K/V/G/O scratch on large chunks with zero extra KV traffic; 0 disables
-_swa_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 
 class SWAExportedState:
@@ -437,10 +432,6 @@ class SlidingAttention(Module):
         self.tp_reduce = False
         self.bc_attn = {}
         self.headwise_gate = False
-        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
-        self._lora_epoch = -1
-        self._lora_qkvg = self._lora_qg = self._lora_kv = False
-        self._lora_bc = True
         self.g_proj = None
         self.key_sinks = key_sinks
         self.sinks = None
@@ -541,7 +532,6 @@ class SlidingAttention(Module):
                 qmap =  qmap + ".o" if qmap is not None else None,
                 out_dtype = out_dtype,
                 select_hq_bits = select_hq_bits,
-                qbits_key = qbits_key,
                 qgroup = key + ".o" if qmap is not None else None,
                 trim_padded_out = True,
             )
@@ -591,7 +581,6 @@ class SlidingAttention(Module):
                 out_dtype = torch.half,
                 pad_to = 1,
                 select_hq_bits = select_hq_bits,
-                qbits_key = qbits_key,
             )
             self.headwise_gate = not full_gate
             self.register_submodule(self.g_proj)
@@ -808,8 +797,6 @@ class SlidingAttention(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
         else:
-            if self._lora_epoch != lora_epoch.value:
-                self._lora_refresh()
             if not isinstance(x, tuple) and x.dim() == 4:
                 # Separate query, key and value inputs, (bsz, seq, 3, hidden): one contiguous tensor each
                 x = tuple(t.contiguous() for t in x.unbind(2))
@@ -828,23 +815,6 @@ class SlidingAttention(Module):
         return to2(x, out_dtype, self.out_dtype)
 
 
-    def _lora_refresh(self):
-        # Runtime LoRA routing for this block, recomputed only when an adapter was attached or
-        # detached (lora_epoch): the sliced q/k/v bundle carries no adapter and the pairwise
-        # bundles add the q/g and k/v deltas themselves (project_qkv); the graphed decode path
-        # needs every adapter handed to the C++ linears (lora_graphed syncs them)
-        self._lora_epoch = lora_epoch.value
-        self._lora_qkvg = has_runtime_lora(self.q_proj, self.k_proj, self.v_proj, self.g_proj)
-        self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
-        self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
-        self._lora_bc = (
-            lora_graphed(
-                self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
-                getattr(self.rel_bias, "proj", None),
-            ) and
-            not has_runtime_lora(self.sink_proj)
-        )
-
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         if isinstance(x, tuple):
             # Separate query, key and value inputs: plain projections, the bundles share one input
@@ -859,11 +829,7 @@ class SlidingAttention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
-        use_lora = params.get("use_lora", True)
-
-        if (
-            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
-        ):
+        if self.multi_qkv is not None and bsz * q_len <= 32:
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
@@ -904,12 +870,6 @@ class SlidingAttention(Module):
                 1, None, None)
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
-            if use_lora and self._lora_qg:
-                xf = x.view(bsz * q_len, -1)
-                if xf.shape[-1] != dim:
-                    xf = xf[:, :dim].contiguous()
-                self.q_proj.apply_lora(xf, q.view(bsz * q_len, -1))
-                self.g_proj.apply_lora(xf, g.view(bsz * q_len, -1))
 
         if self.multi_kv is None or bsz * q_len > 32:
             k = self.k_proj.forward(x, params)
@@ -944,12 +904,6 @@ class SlidingAttention(Module):
                 1, None, None)
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
-            if use_lora and self._lora_kv:
-                xf = x.view(bsz * q_len, -1)
-                if xf.shape[-1] != dim:
-                    xf = xf[:, :dim].contiguous()
-                self.k_proj.apply_lora(xf, k.view(bsz * q_len, -1))
-                self.v_proj.apply_lora(xf, v.view(bsz * q_len, -1))
 
         return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
@@ -959,10 +913,7 @@ class SlidingAttention(Module):
         if self.rel_bias is None and self.sink_proj is None:
             return None, self.sinks
         xq = x[0] if isinstance(x, tuple) else x
-        if self.rel_bias is not None:
-            rel = self.rel_bias.forward_factored(xq, params) if xq.is_cuda else self.rel_bias.forward(xq, params)
-        else:
-            rel = None
+        rel = self.rel_bias.forward(xq, params) if self.rel_bias is not None else None
         sinks = self.sinks
         if self.sink_proj is not None:
             sinks = self.sink_proj.forward(xq, params)[..., : self.num_q_heads].float()
@@ -1177,7 +1128,7 @@ class SlidingAttention(Module):
         k_states, v_states = rsl.get_state_tensors()
         bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)
         return bca.step(x, cache_seqlens, bt, position, positions, position_ids, inv_freq, causal = causal,
-                        xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras)
+                        xk = xk, xv = xv, **extras)
 
 
     def decode_flash_attn_nc(
@@ -1227,13 +1178,11 @@ class SlidingAttention(Module):
             v_new = v,
         )
 
-        # (the gate kernels of the cached path: the gate in half precision ops rounds twice, and the two paths
-        # then differ by more than a rounding, which the output projection amplifies)
         if self.headwise_gate:
-            if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
-            else: ext.mul_sigmoid_broadcast_(o, g)
+            if self.gate_softplus: o *= torch.nn.functional.softplus(g.float()).to(o.dtype).unsqueeze(-1)
+            else: o *= g.sigmoid().unsqueeze(-1)
         o = o.view((bsz, seqlen, self.num_q_heads * self.head_dim))
-        if self.full_gate: ext.mul_sigmoid_(o, g)
+        if self.full_gate: o *= g.sigmoid()
         o = self.project_o(o, bsz, seqlen, params)
         return o
 
@@ -1257,7 +1206,7 @@ class SlidingAttention(Module):
         # its right window covers the whole block (the only keys past a row are the block's own)
         if (
             _bc_attn_enable and non_causal_spans is None and (causal or self.window_right >= seqlen - 1) and
-            _bc_slot_ok(bsz, seqlen) and (self._lora_bc or not params.get("use_lora", True))
+            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
         ):
             rsg = params.get("recurrent_states")
             if rsg is not None:
@@ -1265,86 +1214,6 @@ class SlidingAttention(Module):
                 if o is not None:
                     return o
 
-        # Recurrent state: a short contiguous fp16 K/V span per sequence, viewed as a paged
-        # cache (kv_state_size is a multiple of the page size) so the batch runs as one kernel
-        # call with per-row block tables and sequence lengths
-        rsg = params.get("recurrent_states")
-        assert rsg is not None, "SlidingAttention.forward() called in flash_attn mode with no recurrent states"
-        layer_instance = (self.layer_idx, params.get("layer_instance", 0))
-        if rsg[0].exported:
-            rsl = self.tp_recurrent_lookup[rsg[0].cache]
-        else:
-            rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
-        k_states, v_states = rsl.get_state_tensors()
-
-        # Subdivide long cached causal prefill chunks into bounded blocks, maintaining local
-        # ring cursors (position, window_beg) across sub-chunks so rs is never mutated mid-layer
-        # and every SWA layer computes the exact same cumulative rs.wshift.
-        sub = _swa_sub_chunk
-        if (
-            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
-            causal and non_causal_spans is None and
-            self.window_right == 0 and
-            self.k_conv is None and self.v_conv is None and
-            self.rel_bias is None and
-            not params.get("recurrent_history", False) and
-            "capture" not in params and "capture_sens" not in params
-        ):
-            cur_pos = [rs.position for rs in rsg]
-            cur_wbeg = [rs.window_beg for rs in rsg]
-            sub_seq = max(1, sub // bsz)
-            out = None
-            for t0 in range(0, seqlen, sub_seq):
-                t1 = min(t0 + sub_seq, seqlen)
-                dt = t1 - t0
-                if isinstance(x, tuple):
-                    x_sub = tuple(t[:, t0:t1].contiguous() for t in x)
-                else:
-                    x_sub = x[:, t0:t1]
-                    if not x_sub.is_contiguous():
-                        x_sub = x_sub.contiguous()
-                pos_sub = position + t0
-                poss_sub = None if positions is None else (positions if t0 == 0 else positions + t0)
-                pids_sub = None if position_ids is None else position_ids[:, t0:t1].contiguous()
-                o_sub = self._decode_flash_attn_chunk(
-                    x_sub, bsz, dt, params, rsg, k_states, v_states,
-                    pos_sub, poss_sub, pids_sub, inv_freq,
-                    True, None, cur_pos, cur_wbeg, force_prefill = True,
-                )
-                if out is None:
-                    out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
-                out[:, t0:t1].copy_(o_sub)
-                del o_sub
-            for i, rs in enumerate(rsg):
-                rs.wshift = cur_wbeg[i] - rs.window_beg
-            return out
-
-        return self._decode_flash_attn_chunk(
-            x, bsz, seqlen, params, rsg, k_states, v_states,
-            position, positions, position_ids, inv_freq,
-            causal, non_causal_spans, None, None, force_prefill = False,
-        )
-
-
-    def _decode_flash_attn_chunk(
-        self,
-        x: torch.Tensor,
-        bsz: int,
-        seqlen: int,
-        params: dict,
-        rsg: list,
-        k_states: torch.Tensor,
-        v_states: torch.Tensor,
-        position,
-        positions,
-        position_ids,
-        inv_freq,
-        causal: bool,
-        non_causal_spans,
-        cur_pos: list[int] | None,
-        cur_wbeg: list[int] | None,
-        force_prefill: bool = False,
-    ):
         q, k, v, g = self.project_qkv(x, params)
         rel_bias, sinks = self.query_extras(x, params)
 
@@ -1367,6 +1236,18 @@ class SlidingAttention(Module):
                 inv_freq,
             )
 
+        # Recurrent state: a short contiguous fp16 K/V span per sequence, viewed as a paged
+        # cache (kv_state_size is a multiple of the page size) so the batch runs as one kernel
+        # call with per-row block tables and sequence lengths
+        rsg = params.get("recurrent_states")
+        assert rsg is not None, "SlidingAttention.forward() called in flash_attn mode with no recurrent states"
+        layer_instance = (self.layer_idx, params.get("layer_instance", 0))
+        if rsg[0].exported:
+            rsl = self.tp_recurrent_lookup[rsg[0].cache]
+        else:
+            rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
+        k_states, v_states = rsl.get_state_tensors()
+
         S = self.kv_state_size
         pps = S // PAGE_SIZE
         k_pages = k_states.view(-1, PAGE_SIZE, self.num_kv_heads, self.head_dim)
@@ -1376,7 +1257,7 @@ class SlidingAttention(Module):
         def pad(z):
             return (z + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE
 
-        if not force_prefill and seqlen <= 16 and not non_causal_spans:
+        if seqlen <= 16 and not non_causal_spans:
             # Decode: append into the state (shifting it left first on the rare step where the
             # window run reaches the end of the buffer) and attend over the pages
             bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)
@@ -1397,10 +1278,8 @@ class SlidingAttention(Module):
             # straight from the projection output (nothing staged, the state is untouched until
             # after), then rebase the state onto the tail
             hots, wposs = [], []
-            for i, rs in enumerate(rsg):
-                cpos = cur_pos[i] if cur_pos is not None else rs.position
-                cwbeg = cur_wbeg[i] if cur_wbeg is not None else rs.window_beg
-                cache_pos = cpos - cwbeg
+            for rs in rsg:
+                cache_pos = rs.position - rs.window_beg
                 cache_wpos = max(cache_pos - sw, 0) // PAGE_SIZE * PAGE_SIZE
                 wposs.append(cache_wpos)
                 hots.append(cache_pos - cache_wpos)
@@ -1450,17 +1329,15 @@ class SlidingAttention(Module):
 
             # State update: keep the last window (page-aligned base) of [old || new] per row
             for i, rs in enumerate(rsg):
-                cpos = cur_pos[i] if cur_pos is not None else rs.position
-                cwbeg = cur_wbeg[i] if cur_wbeg is not None else rs.window_beg
-                cache_pos = cpos - cwbeg
+                cache_pos = rs.position - rs.window_beg
                 if cache_pos + seqlen <= S:
                     k_states[rs.slot, cache_pos : cache_pos + seqlen].copy_(k[i])
                     v_states[rs.slot, cache_pos : cache_pos + seqlen].copy_(v[i])
-                    wshift = 0
+                    rs.wshift = 0
                 else:
                     cache_wpos, cache_hot = wposs[i], hots[i]
                     shift = pad(cache_hot + seqlen) - S
-                    wshift = shift + cache_wpos
+                    rs.wshift = shift + cache_wpos
                     n_keep = cache_hot - shift
                     if n_keep > 0:
                         k_states[rs.slot, :n_keep].copy_(k_states[rs.slot, cache_wpos + shift : cache_wpos + cache_hot].clone())
@@ -1471,11 +1348,6 @@ class SlidingAttention(Module):
                         skip = shift - cache_hot
                         k_states[rs.slot, : seqlen - skip].copy_(k[i, skip:])
                         v_states[rs.slot, : seqlen - skip].copy_(v[i, skip:])
-                if cur_pos is not None:
-                    cur_pos[i] = cpos + seqlen
-                    cur_wbeg[i] = cwbeg + wshift
-                else:
-                    rs.wshift = wshift
 
         if self.headwise_gate:
             if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
