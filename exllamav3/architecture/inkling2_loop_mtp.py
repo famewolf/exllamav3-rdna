@@ -65,26 +65,18 @@ def read_inkling2_mtp_config(config: Config, visits: list[int], key_prefix: str 
     assert not read_dict(config_dict, bool, "q_bias", False) and not read_dict(config_dict, bool, "o_bias", False), \
         "Inkling2 drafter: expected projections without bias"
 
-    m.export_layers = inkling2_tap_exports(visits, m.target_layer_ids)
-    return m
-
-
-def inkling2_tap_exports(visits: list[int], ids: list[int]) -> list[tuple[int, int]]:
-    """
-    The (layer, instance) exports for a drafter's target_layer_ids on an Inkling2 target, all but the last tap,
-    which is the final norm's output. Shared by the built-in head and DFlash2 drafters, which count taps alike.
-    The reference counts layer executions: tap v is the running state before execution v, and the number of
-    executions stands for the output of the final norm, which has to be the last tap. Here a layer exports the
-    state it hands on, so tap v is the export of execution v - 1
-    """
+    # Taps. The reference counts layer executions: tap v is the running state before execution v, and the
+    # number of executions stands for the output of the final norm, which has to be the last tap. Here a
+    # layer exports the state it hands on, so tap v is the export of execution v - 1
+    ids = m.target_layer_ids
     assert ids == sorted(set(ids)) and len(ids) >= 2 and ids[-1] == len(visits) and ids[0] >= 1, \
         "Inkling2 drafter: target_layer_ids must be ascending layer executions, the last one the final output"
-    exports = []
+    m.export_layers = []
     for v in ids[:-1]:
         assert visits[:v].count(visits[v]) == 0 or visits[v - 1] == visits[v] - 1, \
             "Inkling2 drafter: a tap at the start of a repeated pass is not implemented"
-        exports.append((visits[v - 1], visits[:v - 1].count(visits[v - 1])))
-    return exports
+        m.export_layers.append((visits[v - 1], visits[:v - 1].count(visits[v - 1])))
+    return m
 
 
 class Inkling2DraftModel(Model):

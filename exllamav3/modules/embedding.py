@@ -1,10 +1,7 @@
 from __future__ import annotations
 from typing_extensions import override
-from functools import partial
-import os
 import torch
 from torch import nn
-import torch.nn.functional as F
 from ..model.config import Config
 from ..util.tensor import to2
 from ..ext import exllamav3_ext as ext
@@ -47,30 +44,22 @@ class TableEmbedding:
         pin.inverse[:ids.numel()] = inverse.view(-1)
         return uids, False
 
-    def decode(self, rows: torch.Tensor, pin, U: int, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+    def decode(self, rows: torch.Tensor, pin, U: int) -> torch.Tensor:
         if self.signs is None:
-            if out_dtype == torch.float32:
-                return rows.float()
             return rows if rows.dtype == torch.bfloat16 else rows.half()
         rings = rows.view(U * self.groups, -1)
         if rows.is_cuda:
-            # fp32 straight from the kernel: exact dequant_rows values, and it skips the fp16
-            # round trip plus a separate upcast pass
-            dtype = torch.float32 if out_dtype == torch.float32 else torch.half
-            out = torch.empty((U * self.groups, GROUP_DIM), dtype = dtype, device = rows.device)
+            out = torch.empty((U * self.groups, GROUP_DIM), dtype = torch.half, device = rows.device)
             ext.ngram_dequant(rings, self.K, None, self.signs, out, True)
         else:
-            out = dequant_rows(rings, self.K, self.codebook, signs = self.signs.repeat(U, 1))
-            if out_dtype != torch.float32:
-                out = out.half()
+            out = dequant_rows(rings, self.K, self.codebook, signs = self.signs.repeat(U, 1)).half()
         out = out.view(U, -1)
         return out if out.shape[1] == self.hidden_size else out[:, :self.hidden_size]
 
-    def forward(self, ids: torch.Tensor, synced: bool = False, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+    def forward(self, ids: torch.Tensor, synced: bool = False) -> torch.Tensor:
         shape = ids.shape
         ids = ids.to("cpu", torch.int64).contiguous()
-        decode = partial(self.decode, out_dtype = out_dtype)
-        out = self.table.lookup(ids, ids.numel(), self.resolve, decode, self.device, synced)
+        out = self.table.lookup(ids, ids.numel(), self.resolve, self.decode, self.device, synced)
         return out.view(*shape, self.hidden_size)
 
     __call__ = forward
@@ -99,9 +88,6 @@ class Embedding(Module):
         self.hidden_size = hidden_size
         self.out_dtype = out_dtype
         self._pinned_staging = {}
-        self._pinned_weight = None
-        self._cuda_weight_views = {}
-        self._zero_copy_enabled = os.environ.get("EXL3_ZERO_COPY_EMBED", "1") != "0"
         self._numel = vocab_size * hidden_size
         self.normalize = normalize
         self.multiplier = multiplier
@@ -144,50 +130,16 @@ class Embedding(Module):
         # a large part of torch's Python decomposition machinery
         self.embedding = nn.Embedding(*weight.shape, _weight = weight, _freeze = True)
 
-    def _get_cuda_weight_view(self, dev: torch.device) -> torch.Tensor | None:
-        if not self._zero_copy_enabled or isinstance(self.embedding, TableEmbedding) or self.embedding is None:
-            return None
-        w = self.embedding.weight
-        if w.device.type != "cpu":
-            return None
-        dev_idx = dev.index if dev.index is not None else 0
-        view = self._cuda_weight_views.get(dev_idx)
-        if view is not None:
-            return view
-        try:
-            if self._pinned_weight is None:
-                self._pinned_weight = w.detach().contiguous().pin_memory()
-                self.embedding.weight = nn.Parameter(self._pinned_weight, requires_grad = False)
-            view = ext.pinned_cuda_view(self._pinned_weight, dev_idx)
-            self._cuda_weight_views[dev_idx] = view
-            return view
-        except RuntimeError:
-            self._zero_copy_enabled = False
-            return None
-
     @override
     def unload(self):
         if isinstance(self.embedding, TableEmbedding):
             self.embedding.table.close()
-        self._cuda_weight_views.clear()
-        self._pinned_weight = None
         self.device = None
         self.embedding = None
 
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
-        if isinstance(self.embedding, TableEmbedding):
-            return x
-        if (
-            x.is_cuda
-            and self._zero_copy_enabled
-            and not params.get("indexed_embeddings")
-            and self.embedding is not None
-            and self.embedding.weight.device.type == "cpu"
-            and self._get_cuda_weight_view(x.device) is not None
-        ):
-            return x
-        return super().prepare_for_device(x, params)
+        return x if isinstance(self.embedding, TableEmbedding) else super().prepare_for_device(x, params)
 
     @override
     def get_tensors(self):
@@ -271,10 +223,7 @@ class Embedding(Module):
             if standard_mask.any():
                 for i in range(bsz):
                     standard_ids_row = input_ids[i][standard_mask[i]]
-                    if isinstance(self.embedding, TableEmbedding):
-                        standard_emb_row = self.embedding.forward(standard_ids_row, out_dtype = out_dtype)
-                    else:
-                        standard_emb_row = self.embedding(standard_ids_row)
+                    standard_emb_row = self.embedding(standard_ids_row)
                     combined_emb[i][standard_mask[i]] = standard_emb_row.to(out_dtype)
 
             # Only normalize standard embeddings
@@ -307,19 +256,11 @@ class Embedding(Module):
         # No indexed embeddings, or none in current batch
         else:
             if isinstance(self.embedding, TableEmbedding):
-                x = self.embedding.forward(x, bool(params.get("pinned_staging")), out_dtype)
+                x = self.embedding.forward(x, bool(params.get("pinned_staging")))
             else:
-                # Drafting loops / DFlash-2 tree pass device-resident ids; if the CPU table has a
-                # zero-copy pinned CUDA view, gather directly on GPU (0 MiB VRAM, zero host sync)
+                # Drafting loops hand over device-resident ids; a CPU-resident table gathers on the host
                 w_dev = self.embedding.weight.device
-                if x.is_cuda and w_dev.type == "cpu":
-                    cuda_w = self._get_cuda_weight_view(x.device)
-                    if cuda_w is not None:
-                        x = F.embedding(x, cuda_w)
-                    else:
-                        x = self.embedding.forward(x.to(w_dev))
-                else:
-                    x = self.embedding.forward(x if x.device == w_dev else x.to(w_dev))
+                x = self.embedding.forward(x if x.device == w_dev else x.to(w_dev))
             if self.multiplier != 1.0:
                 x *= self.multiplier
             x = to2(x, out_dtype, self.out_dtype)

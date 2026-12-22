@@ -29,15 +29,6 @@ def create_ll_tokenizer(tokenizer: Tokenizer) -> LLTokenizer:
     return LLTokenizer(tokenizer.tokenizer.to_str(), eos_token = eos)
 
 
-@lru_cache(128)
-def _get_compiled_matcher(ll_tokenizer: LLTokenizer, g_format: str, g_text: str):
-    grammar = grammar_from(g_format, g_text)
-    matcher = LLMatcher(ll_tokenizer, grammar)
-    if matcher.is_error():
-        raise ValueError(f"Invalid grammar: {matcher.get_error()}")
-    return grammar, matcher
-
-
 class LLGuidanceFilter(Filter):
 
     def __init__(
@@ -98,8 +89,12 @@ class LLGuidanceFilter(Filter):
             g_text = json.dumps(g_text)
 
         self._ll_tokenizer = create_ll_tokenizer(tokenizer)
-        self._grammar, self._base_matcher = _get_compiled_matcher(self._ll_tokenizer, g_format, g_text)
-        self._matcher = self._base_matcher.deep_copy()
+        self._grammar = grammar_from(g_format, g_text)
+        err = LLMatcher.validate_grammar(self._grammar, self._ll_tokenizer)
+        if err:
+            raise ValueError(f"Invalid grammar: {err}")
+
+        self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
         self._consume_prefix = consume_prefix
         self._consumed = 0
         self._bitmask = np.empty(((self._ll_tokenizer.vocab_size + 31) // 32,), dtype = np.int32)
@@ -117,9 +112,10 @@ class LLGuidanceFilter(Filter):
             raise RuntimeError(f"llguidance matcher error: {self._matcher.get_error()}")
 
     def reset(self):
-        # A matcher error state survives reset(), so recover by cloning the cached base matcher
+        # A matcher error state survives reset(), so recover by recreating the matcher (cheap, the
+        # compiled grammar is reused)
         if self._matcher.is_error():
-            self._matcher = self._base_matcher.deep_copy()
+            self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
         else:
             self._matcher.reset()
         self._consumed = 0
@@ -141,7 +137,7 @@ class LLGuidanceFilter(Filter):
             return False
         self._matcher.rollback(num_tokens)
         if self._matcher.is_error():
-            self._matcher = self._base_matcher.deep_copy()
+            self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
             self._consumed = 0
             return False
         self._consumed -= num_tokens

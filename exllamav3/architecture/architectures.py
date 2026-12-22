@@ -50,8 +50,6 @@ from .mistral3 import Mistral3Model
 from .mixtral import MixtralModel
 from .muse_glimmer import MuseGlimmerTextModel
 from .muse_glimmer_assistant import MuseGlimmerAssistantModel
-from .nanbeige import NanbeigeModel
-from .nemochonk import NemoChonkModel
 from .nemotronh import NemotronHModel, NemotronHOmniModel
 from .olmo3 import Olmo3Model
 from .olmohybrid import OlmoHybridModel
@@ -66,7 +64,6 @@ from .qwen3_next import Qwen3NextModel
 from .qwen3_vl import Qwen3VLModel
 from .qwen3_vl_moe import Qwen3VLMoeModel
 from .seedoss import SeedOssModel
-from .sensenova_loop import SenseNovaLoopModel
 from .smollm3 import SmolLM3Model
 from .solar_open_moe import SolarOpenMoeModel
 from .spark2_5 import Spark2_5Model
@@ -133,8 +130,6 @@ ARCHITECTURES = {
         MixtralModel,
         MuseGlimmerTextModel,
         MuseGlimmerAssistantModel,
-        NanbeigeModel,
-        NemoChonkModel,
         NemotronHModel,
         NemotronHOmniModel,
         Olmo3Model,
@@ -157,7 +152,6 @@ ARCHITECTURES = {
         Qwen4MoeVLModel,
         Qwen4VLModel,
         SeedOssModel,
-        SenseNovaLoopModel,
         SmolLM3Model,
         SolarOpenMoeModel,
         Spark2_5Model,

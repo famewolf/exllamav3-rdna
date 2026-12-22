@@ -1,6 +1,5 @@
 from __future__ import annotations
 import torch
-import numpy as np
 import os, re, threading
 from tokenizers import Tokenizer as HFTokenizer, models
 from ..util import synchronized
@@ -258,7 +257,7 @@ class Tokenizer:
         # Update EOS token ID in config if tokenizer_config.json disagrees with config.json (no eos_token there:
         # leave config.json alone rather than forcing the id-2 fallback onto it)
         e = get_default_token_id("eos_token", None, None)
-        if e is not None:
+        if e:
             if config.eos_token_id != e:
                 config.eos_token_id = e
             if e not in config.eos_token_id_list:
@@ -266,7 +265,7 @@ class Tokenizer:
 
         # Read extra additional bonus EOS tokens from generation_config.json because nothing matters anymore
         ee = self.generation_config_dict.get("eos_token_id")
-        if ee is not None:
+        if ee:
             if not isinstance(ee, list):
                 ee = [ee]
             for e in ee:
@@ -396,7 +395,7 @@ class Tokenizer:
             return []
         first = [group[0] for group in groups]
         with _parallel_backend():
-            encs = self.tokenizer.encode_batch_fast(windows(first), add_special_tokens = False)
+            encs = self.tokenizer.encode_batch(windows(first), add_special_tokens = False)
         cuts, retry = [None] * len(groups), []
         for j, group in enumerate(groups):
             if encs[3 * j + 1].ids + encs[3 * j + 2].ids == encs[3 * j].ids:
@@ -405,8 +404,8 @@ class Tokenizer:
                 retry.append((j, group[1:]))
         if retry:
             with _parallel_backend():
-                encs = self.tokenizer.encode_batch_fast(windows([p for _, cands in retry for p in cands]),
-                                                        add_special_tokens = False)
+                encs = self.tokenizer.encode_batch(windows([p for _, cands in retry for p in cands]),
+                                                   add_special_tokens = False)
             i = 0
             for j, cands in retry:
                 for k, p in enumerate(cands):
@@ -427,14 +426,13 @@ class Tokenizer:
         """Backend encode of several texts (special-token mode already set on the backend). Long
         texts are cut at pre-token boundaries and everything goes through one batch call with the
         backend's parallelism on, so a single long prompt is spread over the cores; short inputs take
-        the plain call. `encode_batch_fast`, not `encode_batch`: the plain call builds a char-offset
-        map per sequence, about half its time, and nothing here reads past `.ids`."""
+        the plain call"""
         if sum(len(t) for t in texts) < _CHUNK_MIN_CHARS or len(texts) == 1 and len(texts[0]) < _CHUNK_MIN_CHARS:
             return [self.tokenizer.encode(t, add_special_tokens = False).ids for t in texts]
         groups = [self._chunks(t) for t in texts]
         flat = [c for g in groups for c in g]
         with _parallel_backend():
-            encs = self.tokenizer.encode_batch_fast(flat, add_special_tokens = False)
+            encs = self.tokenizer.encode_batch(flat, add_special_tokens = False)
         out, i = [], 0
         for g in groups:
             ids = []
@@ -585,9 +583,7 @@ class Tokenizer:
             for ids in list_ids:
                 padding_length = max_length - len(ids)
                 padding = torch.full((padding_length,), self.pad_token_id, dtype = torch.long)
-                # numpy builds the int64 buffer from the Python list directly, as in the single-string path below
-                # (the list is one sequence's ids, so the gain is smaller but the same pattern)
-                padded_ids.append(torch.cat((padding, torch.from_numpy(np.array(ids, dtype = "int64"))), dim=0))
+                padded_ids.append(torch.cat((padding, torch.tensor(ids, dtype = torch.long)), dim=0))
                 offsets.append(-padding_length)
 
             stacked_ids = torch.stack(padded_ids, dim=0)
@@ -609,11 +605,9 @@ class Tokenizer:
             if add_eos and self.eos_token_id is not None:
                 ids.append(self.eos_token_id)
 
-            # The ids are the Python list the chunked batch concatenated; numpy builds the int64
-            # buffer from it directly, about 1.5x faster than torch.tensor over a million Python
-            # ints, which was most of the Python cost left once the batch itself stopped tracking
-            # offsets (see `_encode_texts`)
-            ids = torch.from_numpy(np.array(ids, dtype = "int64")).unsqueeze(0)
+            # Typed construction straight from the list: an untyped tensor plus .to() builds the
+            # tensor twice, which is most of the Python cost of a long prompt
+            ids = torch.tensor(ids, dtype = torch.long).unsqueeze(0)
             if return_offsets:
                 return ids, torch.tensor([0], dtype=torch.int)
             else:
@@ -647,16 +641,14 @@ class Tokenizer:
         if not decode_special_tokens:
 
             max_token = self.raw_vocab_size
-            seq = [t for t in seq if t != self.pad_token_id and t != self.eos_token_id and
-                   (t < max_token or t in self.unspecial_id_to_piece)]
+            seq = [t for t in seq if (t != self.pad_token_id and t < max_token and t != self.eos_token_id)]
             if self.eos_token_id in seq: seq = seq[:seq.index(self.eos_token_id)]
             return self.decode_unspecial(seq)
 
         else:
 
             max_token = self.raw_vocab_size
-            seq = [t for t in seq if t != self.pad_token_id and
-                   (t < max_token or t in self.extended_id_to_piece)]
+            seq = [t for t in seq if (t != self.pad_token_id and t < max_token)]
             text = ""
             start = 0
             end = 0
