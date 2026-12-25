@@ -525,10 +525,10 @@ class SparseHead:
         return logits
 
 
-    def _transform(self, v: torch.Tensor) -> torch.Tensor:
+    def _transform(self, v: torch.Tensor, apply_pre_scale: bool = True) -> torch.Tensor:
         """The Linear's output transforms (scales, softcap), all monotone: applied to scores, never needed for ranks"""
         lin = self.linear
-        if lin.pre_scale != 1.0:
+        if apply_pre_scale and lin.pre_scale != 1.0:
             v = v * lin.pre_scale
         if lin.softcap != 0.0:
             v = torch.tanh(v / lin.softcap) * lin.softcap
@@ -592,13 +592,14 @@ class SparseHead:
         )
 
 
-    def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+    def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0, head_pre_scale: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Top-k (scores, vocabulary ids) per position over the subset, scores scaled and softcapped the way the
-        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly
+        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly; head_pre_scale
+        likewise leaves out target pre_scale (output_multiplier) when the drafter expects bare linear logits
         """
         shape = x.shape[:-1]
-        logits = self._transform(self._logits(x.reshape(-1, x.shape[-1]))) * scale
+        logits = self._transform(self._logits(x.reshape(-1, x.shape[-1])), apply_pre_scale = head_pre_scale) * scale
         if softcap > 0.0:
             logits = torch.tanh(logits / softcap) * softcap
         unary, idx = torch.topk(logits, min(k, logits.shape[-1]), dim = -1, sorted = False)

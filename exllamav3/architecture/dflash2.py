@@ -303,6 +303,16 @@ class DFlash2Model(Model):
             return out
 
         lm = target.modules[target.logit_layer_idx]
+        # Targets like Muse Glimmer 1.5 fold output_multiplier (e.g. 1/sqrt(26) = 0.1961) into
+        # target.lm_head.pre_scale, whereas the reference DFlash2 drafter calls bare target.lm_head
+        # (unscaled linear logits) unless its own dflash_config declares output_multiplier /
+        # final_logit_softcapping. Applying target pre_scale compresses unary logits 5.1x relative
+        # to the selector's pairwise dot product (upstream e7e164323a, ported to this structure)
+        raw_unscaled = (
+            self.config.output_multiplier == 1.0
+            and (self.config.final_logit_softcapping or 0.0) == 0.0
+            and getattr(lm, "pre_scale", 1.0) != 1.0
+        )
         sh = lm.sparse_head
         flag = params.get("sparse_head") if sh is not None else None
         if flag is True and sh.ready:
@@ -310,6 +320,7 @@ class DFlash2Model(Model):
             unary, cands = sh.topk(
                 lm.prepare_for_device(state[:, 1:].half(), params), self.selector.top_k,
                 scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
+                head_pre_scale = not raw_unscaled,
             )
             out, confidence = self.selector.walk_candidates(
                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
@@ -319,7 +330,10 @@ class DFlash2Model(Model):
                 params["draft_conf"] = confidence
             return out
         logits = lm.prepare_for_device(state.half(), params)
-        logits = lm.forward(logits, params)
+        head_params = dict(params)
+        if raw_unscaled:
+            head_params["head_raw_unscaled"] = True
+        logits = lm.forward(logits, head_params)
         if flag == "probe":
             full_ids = torch.argmax(logits[:, 1:, :target.config.vocab_size], dim = -1)
             sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
